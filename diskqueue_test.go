@@ -437,6 +437,44 @@ next:
 done:
 }
 
+// a queue that is killed before its first sync must not lose messages
+func TestDiskQueueKilledBeforeFirstSync(t *testing.T) {
+	for _, emptied := range []bool{false, true} {
+		t.Run(fmt.Sprintf("emptied=%t", emptied), func(t *testing.T) {
+			l := NewTestLogger(t)
+			dqName := "test_disk_queue_killed" + strconv.Itoa(int(time.Now().Unix()))
+			tmpDir, err := ioutil.TempDir("", fmt.Sprintf("nsq-test-%d", time.Now().UnixNano()))
+			if err != nil {
+				panic(err)
+			}
+			defer os.RemoveAll(tmpDir)
+
+			// never syncs on its own, and is not closed before the restart
+			killed := New(dqName, tmpDir, 1<<20, 0, 1<<10, 2500, time.Hour, l)
+			defer killed.Close()
+			if emptied {
+				Nil(t, killed.Put([]byte("removed")))
+				Nil(t, killed.Empty())
+			}
+			for i := 0; i < 10; i++ {
+				Nil(t, killed.Put([]byte(strconv.Itoa(i))))
+			}
+
+			dq := New(dqName, tmpDir, 1<<20, 0, 1<<10, 2500, time.Hour, l)
+			defer dq.Close()
+			Nil(t, dq.Put([]byte("10")))
+			for i := 0; i <= 10; i++ {
+				select {
+				case msg := <-dq.ReadChan():
+					Equal(t, strconv.Itoa(i), string(msg))
+				case <-time.After(5 * time.Second):
+					t.Fatalf("message %d is lost", i)
+				}
+			}
+		})
+	}
+}
+
 func TestDiskQueueTorture(t *testing.T) {
 	var wg sync.WaitGroup
 

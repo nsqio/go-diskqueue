@@ -78,6 +78,7 @@ type diskQueue struct {
 	syncTimeout         time.Duration // duration of time per fsync
 	exitFlag            int32
 	needSync            bool
+	hasMetaData         bool // whether the metadata file exists
 
 	// keeps track of the position where we have read
 	// (but not yet sent over readChan)
@@ -242,6 +243,7 @@ func (d *diskQueue) deleteAllFiles() error {
 		d.logf(ERROR, "DISKQUEUE(%s) failed to remove metadata file - %s", d.name, innerErr)
 		return innerErr
 	}
+	d.hasMetaData = false
 
 	return err
 }
@@ -414,6 +416,15 @@ func (d *diskQueue) writeOne(data []byte) error {
 		}
 	}
 
+	// without metadata a restarted queue does not look at existing files, so
+	// messages written before the first sync would be lost if we are killed
+	if !d.hasMetaData {
+		err = d.persistMetaData()
+		if err != nil {
+			d.logf(ERROR, "DISKQUEUE(%s) failed to persist metadata - %s", d.name, err)
+		}
+	}
+
 	d.writeBuf.Reset()
 	err = binary.Write(&d.writeBuf, binary.BigEndian, dataLen)
 	if err != nil {
@@ -470,6 +481,7 @@ func (d *diskQueue) retrieveMetaData() error {
 		return err
 	}
 	defer f.Close()
+	d.hasMetaData = true
 
 	var depth int64
 	_, err = fmt.Fscanf(f, "%d\n%d,%d\n%d,%d\n",
@@ -535,7 +547,13 @@ func (d *diskQueue) persistMetaData() error {
 	f.Close()
 
 	// atomically rename
-	return os.Rename(tmpFileName, fileName)
+	err = os.Rename(tmpFileName, fileName)
+	if err != nil {
+		return err
+	}
+	d.hasMetaData = true
+
+	return nil
 }
 
 func (d *diskQueue) metaDataFileName() string {
