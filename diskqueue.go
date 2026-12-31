@@ -109,9 +109,15 @@ type diskQueue struct {
 
 // New instantiates an instance of diskQueue, retrieving metadata
 // from the filesystem and starting the read ahead goroutine
+//
+// A nil logf logs to slog.Default()
 func New(name string, dataPath string, maxBytesPerFile int64,
 	minMsgSize int32, maxMsgSize int32,
 	syncEvery int64, syncTimeout time.Duration, logf AppLogFunc) Interface {
+	if logf == nil {
+		logf = defaultLogFunc
+	}
+
 	d := diskQueue{
 		name:              name,
 		dataPath:          dataPath,

@@ -1,3 +1,3 @@
 module github.com/nsqio/go-diskqueue
 
-go 1.13
+go 1.21
