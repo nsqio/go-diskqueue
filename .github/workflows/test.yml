@@ -6,15 +6,15 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-20.04
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
         gover:
-          - "1.18"
-          - "1.19"
-          - "1.20"
+          - "1.21"
+          - "1.26"
+          - "1.27"
         goarch:
           - "amd64"
           - "386"
@@ -24,7 +24,7 @@ jobs:
       GOARCH: "${{matrix.goarch}}"
 
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v7
 
       - name: test
         run: |
