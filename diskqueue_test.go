@@ -893,6 +893,55 @@ func TestDiskQueueRestartAtEndOfFile(t *testing.T) {
 	assertOnlyCurrentFile(t, tmpDir, dq)
 }
 
+// the roll is persisted before the first write to the new file, so a crash or a
+// failed write can leave it missing or empty
+func TestDiskQueueRestartAfterRollWithoutWrite(t *testing.T) {
+	for _, empty := range []bool{false, true} {
+		t.Run(fmt.Sprintf("empty=%t", empty), func(t *testing.T) {
+			tmpDir := t.TempDir()
+			name := "test_restart_no_write"
+			d := &diskQueue{name: name, dataPath: tmpDir}
+			Nil(t, os.WriteFile(d.fileName(0), append([]byte{0, 0, 0, 10}, "0123456789"...), 0600))
+			if empty {
+				Nil(t, os.WriteFile(d.fileName(1), nil, 0600))
+			}
+			Nil(t, os.WriteFile(d.metaDataFileName(), []byte("0\n0,14\n1,0\n"), 0600))
+
+			fatalLog := func(lvl LogLevel, f string, args ...interface{}) {
+				if lvl >= WARN {
+					t.Errorf(lvl.String()+": "+f, args...)
+				}
+			}
+			dq := New(name, tmpDir, 50, 10, 10, 2500, time.Hour, fatalLog)
+			defer dq.Close()
+
+			Equal(t, int64(0), dq.Depth())
+			Nil(t, dq.Put([]byte("abcdefghij")))
+			Equal(t, []byte("abcdefghij"), <-dq.ReadChan())
+			Equal(t, int64(0), dq.Depth())
+			assertOnlyCurrentFile(t, tmpDir, dq)
+		})
+	}
+}
+
+// a sync left pending by the reader must not recreate metadata after Empty
+func TestDiskQueueEmptyAfterRoll(t *testing.T) {
+	tmpDir := t.TempDir()
+	// 14 bytes per record, 3 records per file
+	dq := New("test_empty_after_roll", tmpDir, 50, 10, 10, 2500, time.Hour, NewTestLogger(t))
+	defer dq.Close()
+	msg := []byte("0123456789")
+
+	for i := 0; i < 3; i++ {
+		Nil(t, dq.Put(msg))
+		<-dq.ReadChan()
+	}
+	Nil(t, dq.Put(msg)) // rolls
+	Nil(t, dq.Empty())
+	dq.Depth() // wait for ioLoop to finish its next iteration
+	assertFileNotExist(t, dq.(*diskQueue).metaDataFileName())
+}
+
 // consumed files must be removed, and never renamed to .bad
 func assertOnlyCurrentFile(t *testing.T, dir string, dq Interface) {
 	files, err := filepath.Glob(filepath.Join(dir, "*.diskqueue.[0-9]*"))

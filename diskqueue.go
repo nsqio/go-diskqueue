@@ -54,6 +54,9 @@ type Interface interface {
 	Empty() error
 }
 
+// returned by readOne when it moved past a consumed file without reading
+var errReadFileConsumed = errors.New("read file consumed")
+
 // diskQueue implements a filesystem backed FIFO queue
 type diskQueue struct {
 	// 64bit atomic vars need to be first for proper alignment on 32bit platforms
@@ -327,8 +330,10 @@ func (d *diskQueue) readOne() ([]byte, error) {
 		d.readPos = 0
 		d.nextReadFileNum = d.readFileNum
 		d.nextReadPos = 0
+		d.checkTailCorruption(d.depth)
 
-		return d.readOne()
+		// there may be nothing left to read, and a sync is now pending
+		return nil, errReadFileConsumed
 	}
 
 	err = binary.Read(d.reader, binary.BigEndian, &msgSize)
@@ -699,6 +704,9 @@ func (d *diskQueue) ioLoop() {
 		if d.readFileNum < d.writeFileNum || (d.readFileNum == d.writeFileNum && d.readPos < d.writePos) {
 			if d.nextReadPos == d.readPos {
 				dataRead, err = d.readOne()
+				if err == errReadFileConsumed {
+					continue
+				}
 				if err != nil {
 					d.logf(ERROR, "DISKQUEUE(%s) reading at %d of %s - %s",
 						d.name, d.readPos, d.fileName(d.readFileNum), err)
