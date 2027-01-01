@@ -283,6 +283,23 @@ func TestDiskQueueEmpty(t *testing.T) {
 	Equal(t, dq.(*diskQueue).readPos, dq.(*diskQueue).nextReadPos)
 }
 
+// a failed sync stays pending, and its retry must not recreate metadata after Empty
+func TestDiskQueueEmptyAfterFailedSync(t *testing.T) {
+	dq := New("test_empty_failed_sync", t.TempDir(), 1024, 4, 1<<10, 1, time.Hour, NewTestLogger(t))
+	defer dq.Close()
+	dq.Depth() // wait for ioLoop to start
+
+	// a directory in place of the metadata file makes sync fail until Empty removes it
+	metaData := dq.(*diskQueue).metaDataFileName()
+	Nil(t, os.Mkdir(metaData, 0700))
+	Nil(t, dq.Put([]byte("test")))
+	Nil(t, dq.Empty())
+
+	dq.Depth() // wait for ioLoop to finish its next iteration
+	_, err := os.Stat(metaData)
+	Equal(t, true, os.IsNotExist(err))
+}
+
 func TestDiskQueueCorruption(t *testing.T) {
 	l := NewTestLogger(t)
 	dqName := "test_disk_queue_corruption" + strconv.Itoa(int(time.Now().Unix()))
