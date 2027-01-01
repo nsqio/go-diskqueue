@@ -316,6 +316,21 @@ func (d *diskQueue) readOne() ([]byte, error) {
 		d.reader = bufio.NewReader(d.readFile)
 	}
 
+	// the writer can roll to a new file after we've already consumed the last
+	// message of this one, so the rotation check below never saw its final size
+	if d.readFileNum < d.writeFileNum && d.readPos > 0 && d.readPos == d.maxBytesPerFileRead {
+		d.readFile.Close()
+		d.readFile = nil
+
+		d.removeReadFile(d.readFileNum)
+		d.readFileNum++
+		d.readPos = 0
+		d.nextReadFileNum = d.readFileNum
+		d.nextReadPos = 0
+
+		return d.readOne()
+	}
+
 	err = binary.Read(d.reader, binary.BigEndian, &msgSize)
 	if err != nil {
 		d.readFile.Close()
@@ -594,17 +609,22 @@ func (d *diskQueue) moveForward() {
 
 	// see if we need to clean up the old file
 	if oldReadFileNum != d.nextReadFileNum {
-		// sync every time we start reading from a new file
-		d.needSync = true
-
-		fn := d.fileName(oldReadFileNum)
-		err := os.Remove(fn)
-		if err != nil {
-			d.logf(ERROR, "DISKQUEUE(%s) failed to Remove(%s) - %s", d.name, fn, err)
-		}
+		d.removeReadFile(oldReadFileNum)
 	}
 
 	d.checkTailCorruption(d.depth)
+}
+
+// removeReadFile deletes a data file that has been completely consumed
+func (d *diskQueue) removeReadFile(fileNum int64) {
+	// sync every time we start reading from a new file
+	d.needSync = true
+
+	fn := d.fileName(fileNum)
+	err := os.Remove(fn)
+	if err != nil {
+		d.logf(ERROR, "DISKQUEUE(%s) failed to Remove(%s) - %s", d.name, fn, err)
+	}
 }
 
 func (d *diskQueue) handleReadError() {

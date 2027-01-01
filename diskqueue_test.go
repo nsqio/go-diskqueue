@@ -847,3 +847,56 @@ func TestWriteRollReadEOF(t *testing.T) {
 		return err
 	})
 }
+
+// the writer rolls after the reader has consumed (or read ahead) the last
+// message of a file: https://github.com/nsqio/go-diskqueue/issues/42
+func TestDiskQueueRollBehindReader(t *testing.T) {
+	for _, lag := range []int{0, 1} {
+		t.Run(fmt.Sprintf("lag=%d", lag), func(t *testing.T) {
+			tmpDir := t.TempDir()
+			// 14 bytes per record, 3 records per file
+			dq := New("test_roll_behind", tmpDir, 50, 10, 10, 2500, time.Hour, NewTestLogger(t))
+			defer dq.Close()
+			msg := func(i int) []byte { return []byte(fmt.Sprintf("%010d", i)) }
+
+			for i := 0; i < 10; i++ {
+				Nil(t, dq.Put(msg(i)))
+				if i >= lag {
+					Equal(t, msg(i-lag), <-dq.ReadChan())
+				}
+			}
+			for i := 10 - lag; i < 10; i++ {
+				Equal(t, msg(i), <-dq.ReadChan())
+			}
+			Equal(t, int64(0), dq.Depth())
+
+			assertOnlyCurrentFile(t, tmpDir, dq)
+		})
+	}
+}
+
+// metadata can be persisted with the reader at the end of a completed file
+func TestDiskQueueRestartAtEndOfFile(t *testing.T) {
+	tmpDir := t.TempDir()
+	name := "test_restart_eof"
+	record := append([]byte{0, 0, 0, 10}, "0123456789"...)
+	d := &diskQueue{name: name, dataPath: tmpDir}
+	Nil(t, os.WriteFile(d.fileName(0), record, 0600))
+	Nil(t, os.WriteFile(d.fileName(1), record, 0600))
+	Nil(t, os.WriteFile(d.metaDataFileName(), []byte("1\n0,14\n1,14\n"), 0600))
+
+	dq := New(name, tmpDir, 50, 10, 10, 2500, time.Hour, NewTestLogger(t))
+	defer dq.Close()
+	Equal(t, []byte("0123456789"), <-dq.ReadChan())
+	Equal(t, int64(0), dq.Depth())
+
+	assertOnlyCurrentFile(t, tmpDir, dq)
+}
+
+// consumed files must be removed, and never renamed to .bad
+func assertOnlyCurrentFile(t *testing.T, dir string, dq Interface) {
+	files, err := filepath.Glob(filepath.Join(dir, "*.diskqueue.[0-9]*"))
+	Nil(t, err)
+	d := dq.(*diskQueue)
+	Equal(t, []string{d.fileName(d.writeFileNum)}, files)
+}
