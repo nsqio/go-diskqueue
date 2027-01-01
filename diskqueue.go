@@ -28,6 +28,30 @@ const (
 
 type AppLogFunc func(lvl LogLevel, f string, args ...interface{})
 
+// Callback is a function the queue calls to signal an event.
+//
+// It runs synchronously on the queue's internal goroutine, which serves all
+// reads, writes and requests, so the queue makes no progress until it returns.
+// A Callback must not call Depth, Put, Empty, Close or Delete on the same queue,
+// or receive from ReadChan or PeekChan: each of these waits on that goroutine
+// and deadlocks. It must also not wait on anything (such as a mutex) held by a
+// caller of those methods. To act on the queue, start a new goroutine or signal
+// an existing one without blocking.
+type Callback func()
+
+// CallbackOption registers a Callback with New
+type CallbackOption func(*diskQueue)
+
+// WithEmptyCallback registers cb to be called each time a read leaves the queue
+// empty. It is not called when Empty discards the remaining messages, or when
+// the queue skips over corrupted data without a read. Messages written while cb
+// runs are not accepted until it returns.
+func WithEmptyCallback(cb Callback) CallbackOption {
+	return func(d *diskQueue) {
+		d.emptyCallback = cb
+	}
+}
+
 func (l LogLevel) String() string {
 	switch l {
 	case 1:
@@ -104,14 +128,15 @@ type diskQueue struct {
 	exitChan          chan int
 	exitSyncChan      chan int
 
-	logf AppLogFunc
+	logf          AppLogFunc
+	emptyCallback Callback
 }
 
 // New instantiates an instance of diskQueue, retrieving metadata
 // from the filesystem and starting the read ahead goroutine
 func New(name string, dataPath string, maxBytesPerFile int64,
 	minMsgSize int32, maxMsgSize int32,
-	syncEvery int64, syncTimeout time.Duration, logf AppLogFunc) Interface {
+	syncEvery int64, syncTimeout time.Duration, logf AppLogFunc, opts ...CallbackOption) Interface {
 	d := diskQueue{
 		name:              name,
 		dataPath:          dataPath,
@@ -130,6 +155,9 @@ func New(name string, dataPath string, maxBytesPerFile int64,
 		syncEvery:         syncEvery,
 		syncTimeout:       syncTimeout,
 		logf:              logf,
+	}
+	for _, opt := range opts {
+		opt(&d)
 	}
 
 	// no need to lock here, nothing else could possibly be touching this instance
@@ -721,6 +749,9 @@ func (d *diskQueue) ioLoop() {
 			count++
 			// moveForward sets needSync flag if a file is removed
 			d.moveForward()
+			if d.depth == 0 && d.emptyCallback != nil {
+				d.emptyCallback()
+			}
 		case d.depthChan <- d.depth:
 		case <-d.emptyChan:
 			d.emptyResponseChan <- d.deleteAllFiles()

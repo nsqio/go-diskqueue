@@ -209,6 +209,39 @@ func TestDiskQueuePeek(t *testing.T) {
 
 }
 
+func TestDiskQueueEmptyCallback(t *testing.T) {
+	var calls int64
+	dq := New("test_empty_callback", t.TempDir(), 1024, 4, 1<<10, 2500, 2*time.Second, NewTestLogger(t),
+		WithEmptyCallback(func() { atomic.AddInt64(&calls, 1) }))
+	defer dq.Close()
+
+	// Depth is answered by ioLoop, so it returns only after any callback has run
+	assertCalls := func(expected int64) {
+		dq.Depth()
+		Equal(t, expected, atomic.LoadInt64(&calls))
+	}
+	msg := []byte("test")
+
+	assertCalls(0)
+	Nil(t, dq.Put(msg))
+	Nil(t, dq.Put(msg))
+	<-dq.PeekChan()
+	<-dq.ReadChan()
+	assertCalls(0) // one message left
+	<-dq.ReadChan()
+	assertCalls(1)
+
+	// called again the next time the queue is drained
+	Nil(t, dq.Put(msg))
+	<-dq.ReadChan()
+	assertCalls(2)
+
+	// but not when messages are discarded
+	Nil(t, dq.Put(msg))
+	Nil(t, dq.Empty())
+	assertCalls(2)
+}
+
 func assertFileNotExist(t *testing.T, fn string) {
 	f, err := os.OpenFile(fn, os.O_RDONLY, 0600)
 	Equal(t, (*os.File)(nil), f)
