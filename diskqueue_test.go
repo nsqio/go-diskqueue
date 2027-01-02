@@ -530,7 +530,7 @@ func TestDiskQueuePutFailsWithoutMetaData(t *testing.T) {
 	Nil(t, os.Mkdir(metaData, 0700))
 	NotNil(t, dq.Put([]byte("lost")))
 	Equal(t, int64(0), dq.Depth())
-	tmpFiles, err := filepath.Glob(metaData + ".*.tmp")
+	tmpFiles, err := filepath.Glob(metaData + "*.tmp")
 	Nil(t, err)
 	Equal(t, 0, len(tmpFiles))
 
