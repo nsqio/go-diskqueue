@@ -258,7 +258,6 @@ func TestDiskQueueEmpty(t *testing.T) {
 	Equal(t, dq.(*diskQueue).writeFileNum, dq.(*diskQueue).readFileNum)
 	Equal(t, dq.(*diskQueue).writePos, dq.(*diskQueue).readPos)
 	Equal(t, dq.(*diskQueue).readPos, dq.(*diskQueue).nextReadPos)
-	Equal(t, dq.(*diskQueue).readFileNum, dq.(*diskQueue).nextReadFileNum)
 
 	for i := 0; i < 100; i++ {
 		err := dq.Put(msg)
@@ -1110,4 +1109,39 @@ func TestDiskQueueCloseSyncsData(t *testing.T) {
 	dq.Depth() // wait for ioLoop
 	dq.(*diskQueue).writeFile.Close()
 	NotNil(t, dq.Close())
+}
+
+// 14 bytes per record, 3 records per file
+func newSmallDiskQueue(t *testing.T, dir string) *diskQueue {
+	return New("test", dir, 50, 10, 10, 2500, time.Hour, NewTestLogger(t)).(*diskQueue)
+}
+
+// putN and readN use messages numbered from first to last
+func putN(t *testing.T, dq Interface, first int, last int) {
+	for i := first; i <= last; i++ {
+		Nil(t, dq.Put([]byte(fmt.Sprintf("%010d", i))))
+	}
+}
+
+func readN(t *testing.T, dq Interface, first int, last int) {
+	for i := first; i <= last; i++ {
+		select {
+		case msg := <-dq.ReadChan():
+			Equal(t, fmt.Sprintf("%010d", i), string(msg))
+		case <-time.After(5 * time.Second):
+			t.Fatalf("message %d is lost", i)
+		}
+	}
+}
+
+func TestDiskQueueRestartWithSmallerFiles(t *testing.T) {
+	tmpDir := t.TempDir()
+	dq := New("test", tmpDir, 1000, 10, 10, 2500, time.Hour, NewTestLogger(t))
+	putN(t, dq, 1, 20)
+	Nil(t, dq.Close())
+
+	dq = newSmallDiskQueue(t, tmpDir)
+	defer dq.Close()
+	readN(t, dq, 1, 20)
+	Equal(t, int64(0), dq.Depth())
 }
