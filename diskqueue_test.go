@@ -1213,6 +1213,65 @@ func TestDiskQueueOpenAlwaysFails(t *testing.T) {
 	Equal(t, int64(0), dq.Depth())
 }
 
+// don't accept anything until we know what's in the queue
+func TestDiskQueueDirectoryUnreadable(t *testing.T) {
+	setRetries(t, time.Millisecond, 3)
+	tmpDir := filepath.Join(t.TempDir(), "data")
+	err := os.Symlink(t.TempDir(), tmpDir) // so that we can replace it atomically
+	if err != nil {
+		t.Skip(err)
+	}
+	dq := newSmallDiskQueue(t, tmpDir)
+	putN(t, dq, 1, 8)
+	Nil(t, dq.Close())
+
+	repair := breakFile(t, tmpDir)
+	dq = newSmallDiskQueue(t, tmpDir)
+	defer dq.Close()
+	NotNil(t, dq.Put([]byte("not stored")))
+	NotNil(t, dq.Empty())
+	repair()
+	readN(t, dq, 1, 8)
+	putN(t, dq, 9, 9)
+	readN(t, dq, 9, 9)
+}
+
+// we should be able to rebuild metadata from the data files
+func TestDiskQueueRebuildMetaData(t *testing.T) {
+	for _, content := range []string{"missing", "", "1\n2,", "garbage"} {
+		t.Run(content, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			dq := newSmallDiskQueue(t, tmpDir)
+			putN(t, dq, 1, 16) // files 0 to 5
+			readN(t, dq, 1, 7)
+			Nil(t, dq.Close())
+
+			Nil(t, os.Remove(dq.fileName(3))) // messages 10 to 12
+			Nil(t, os.WriteFile(dq.fileName(9)+".bad", nil, 0600))
+			// other queues
+			for _, name := range []string{"test.diskqueue", "tes", "test2", "test:ch", "test.diskqueue.000000.dat"} {
+				other := &diskQueue{name: name, dataPath: tmpDir}
+				Nil(t, os.WriteFile(other.fileName(0), []byte("other"), 0600))
+				Nil(t, os.WriteFile(other.fileName(20), []byte("other"), 0600))
+			}
+			if content == "missing" {
+				Nil(t, os.Remove(dq.metaDataFileName()))
+			} else {
+				Nil(t, os.WriteFile(dq.metaDataFileName(), []byte(content), 0600))
+			}
+
+			dq = newSmallDiskQueue(t, tmpDir)
+			defer dq.Close()
+			Equal(t, int64(10), dq.writeFileNum)
+			Equal(t, int64(7), dq.Depth())
+			readN(t, dq, 7, 9)
+			readN(t, dq, 13, 16)
+			putN(t, dq, 17, 17)
+			readN(t, dq, 17, 17)
+		})
+	}
+}
+
 // never write over files the metadata doesn't know about, even after a gap
 func TestDiskQueueKeepsFilesAfterGap(t *testing.T) {
 	tmpDir := t.TempDir()

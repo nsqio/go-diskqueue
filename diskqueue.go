@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"strings"
 	"sync"
 	"time"
 )
@@ -91,6 +92,7 @@ type diskQueue struct {
 	syncTimeout     time.Duration // duration of time per fsync
 	exitFlag        int32
 	needSync        bool
+	loadErr         error // non-nil until we can load our state from disk
 
 	// keeps track of the position where we have read
 	// (but not yet sent over readChan)
@@ -154,10 +156,7 @@ func New(name string, dataPath string, maxBytesPerFile int64,
 	}
 
 	// no need to lock here, nothing else could possibly be touching this instance
-	err := d.retrieveMetaData()
-	if err != nil && !os.IsNotExist(err) {
-		d.logf(ERROR, "DISKQUEUE(%s) failed to retrieveMetaData - %s", d.name, err)
-	}
+	d.load()
 
 	go d.ioLoop()
 	return &d
@@ -253,6 +252,10 @@ func (d *diskQueue) Empty() error {
 
 // empty skips past everything we've written, sync then removes the files
 func (d *diskQueue) empty() error {
+	if d.loadErr != nil {
+		return d.loadErr
+	}
+
 	d.closeReadFile()
 	d.endWriteFile()
 	if d.removeFileNum == d.writeFileNum {
@@ -273,6 +276,10 @@ func (d *diskQueue) empty() error {
 }
 
 func (d *diskQueue) deleteAllFiles() error {
+	if d.loadErr != nil {
+		return d.loadErr
+	}
+
 	// metadata goes last, so that we know where we were if this fails
 	for ; d.removeFileNum <= d.writeFileNum; d.removeFileNum++ {
 		err := os.Remove(d.fileName(d.removeFileNum))
@@ -381,6 +388,10 @@ func (d *diskQueue) readMessage(r io.Reader) ([]byte, error) {
 func (d *diskQueue) writeOne(data []byte) error {
 	var err error
 
+	if d.loadErr != nil {
+		return d.loadErr
+	}
+
 	dataLen := int32(len(data))
 	totalBytes := int64(4 + dataLen)
 
@@ -462,6 +473,10 @@ func (d *diskQueue) trySync() {
 // sync fsyncs the current writeFile, persists metadata, and removes
 // consumed files
 func (d *diskQueue) sync() error {
+	if d.loadErr != nil {
+		return d.loadErr
+	}
+
 	if d.writeFile != nil {
 		err := d.writeFile.Sync()
 		if err != nil {
@@ -498,11 +513,35 @@ func (d *diskQueue) sync() error {
 	return nil
 }
 
+func (d *diskQueue) load() {
+	d.loadErr = d.retrieveMetaData()
+	if d.loadErr != nil {
+		d.logf(ERROR, "DISKQUEUE(%s) failed to retrieveMetaData - %s", d.name, d.loadErr)
+	}
+}
+
 // retrieveMetaData initializes state from the filesystem
 func (d *diskQueue) retrieveMetaData() error {
-	err := d.readMetaData()
-	d.recoverFiles()
-	return err
+	last := int64(-1)
+	metaErr := d.readMetaData()
+	if metaErr != nil {
+		first, l, err := d.findFiles()
+		if err != nil {
+			return err
+		}
+		last = l
+		d.depth = 0
+		d.readFileNum, d.readPos = first, 0
+		d.writeFileNum, d.writePos = first, 0
+	}
+	d.recoverFiles(last)
+
+	if metaErr != nil && !os.IsNotExist(metaErr) {
+		d.logf(ERROR, "DISKQUEUE(%s) failed to read metadata, rebuilt from the data files - %s", d.name, metaErr)
+		// otherwise we might be able to read the old metadata next time
+		return d.persistMetaData()
+	}
+	return nil
 }
 
 func (d *diskQueue) readMetaData() error {
@@ -527,9 +566,52 @@ func (d *diskQueue) readMetaData() error {
 	return nil
 }
 
+// findFiles returns the first data file and the last number in use, for when
+// we have no metadata (without data files, first is the next unused number)
+func (d *diskQueue) findFiles() (first int64, last int64, err error) {
+	dir, metaName := path.Split(d.metaDataFileName())
+	prefix := strings.TrimSuffix(metaName, "meta.dat")
+
+	first, last = -1, -1
+	f, err := os.OpenFile(path.Clean(dir), os.O_RDONLY, 0600)
+	if os.IsNotExist(err) {
+		return 0, -1, nil
+	}
+	if err != nil {
+		return first, last, err
+	}
+	defer f.Close()
+	names, err := f.Readdirnames(-1)
+	if err != nil {
+		return first, last, err
+	}
+
+	for _, name := range names {
+		if !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		var n int64
+		fmt.Sscanf(name[len(prefix):], "%d", &n)
+		dataName := path.Base(d.fileName(n))
+		if name != dataName && name != dataName+".bad" {
+			continue // metadata, or another queue with a similar name
+		}
+		if n > last {
+			last = n
+		}
+		if name == dataName && (first < 0 || n < first) {
+			first = n
+		}
+	}
+	if first < 0 {
+		first = last + 1
+	}
+	return first, last, nil
+}
+
 // recoverFiles catches up with the data files, which are newer than the
 // metadata if we didn't exit cleanly
-func (d *diskQueue) recoverFiles() {
+func (d *diskQueue) recoverFiles(last int64) {
 	// we might not have gotten to removing these
 	d.removeFileNum = d.readFileNum
 	for d.removeFileNum > 0 && d.fileNumUsed(d.removeFileNum-1) {
@@ -546,7 +628,9 @@ func (d *diskQueue) recoverFiles() {
 	if size < 0 {
 		size = 0
 	}
-	last := d.writeFileNum
+	if last < d.writeFileNum {
+		last = d.writeFileNum
+	}
 	for d.fileNumUsed(last + 1) {
 		last++
 	}
@@ -721,6 +805,13 @@ func (d *diskQueue) ioLoop() {
 	syncTicker := time.NewTicker(d.syncTimeout)
 
 	for {
+		if d.loadErr != nil && retryChan == nil {
+			d.load()
+			if d.loadErr != nil {
+				retryChan = time.After(retryInterval)
+			}
+		}
+
 		// dont sync all the time :)
 		if count == d.syncEvery {
 			d.needSync = true
