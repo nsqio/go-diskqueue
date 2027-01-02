@@ -186,11 +186,7 @@ func (d *diskQueue) Put(data []byte) error {
 
 // Close cleans up the queue and persists metadata
 func (d *diskQueue) Close() error {
-	err := d.exit(false)
-	if err != nil {
-		return err
-	}
-	return d.sync()
+	return d.exit(false)
 }
 
 func (d *diskQueue) Delete() error {
@@ -215,17 +211,13 @@ func (d *diskQueue) exit(deleted bool) error {
 
 	close(d.depthChan)
 
-	if d.readFile != nil {
-		d.readFile.Close()
-		d.readFile = nil
+	var err error
+	if !deleted {
+		err = d.sync()
 	}
-
-	if d.writeFile != nil {
-		d.writeFile.Close()
-		d.writeFile = nil
-	}
-
-	return nil
+	d.closeReadFile()
+	d.closeWriteFile()
+	return err
 }
 
 // Empty destructively clears out any pending data in the queue
@@ -261,15 +253,8 @@ func (d *diskQueue) deleteAllFiles() error {
 func (d *diskQueue) skipToNextRWFile() error {
 	var err error
 
-	if d.readFile != nil {
-		d.readFile.Close()
-		d.readFile = nil
-	}
-
-	if d.writeFile != nil {
-		d.writeFile.Close()
-		d.writeFile = nil
-	}
+	d.closeReadFile()
+	d.closeWriteFile()
 
 	for i := d.readFileNum; i <= d.writeFileNum; i++ {
 		fn := d.fileName(i)
@@ -288,6 +273,20 @@ func (d *diskQueue) skipToNextRWFile() error {
 	d.depth = 0
 
 	return err
+}
+
+func (d *diskQueue) closeReadFile() {
+	if d.readFile != nil {
+		d.readFile.Close()
+		d.readFile = nil
+	}
+}
+
+func (d *diskQueue) closeWriteFile() {
+	if d.writeFile != nil {
+		d.writeFile.Close()
+		d.writeFile = nil
+	}
 }
 
 // advanceWriteFile moves writes to the next file, which the saved metadata does

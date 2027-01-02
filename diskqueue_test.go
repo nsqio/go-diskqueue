@@ -1102,3 +1102,12 @@ func assertOnlyCurrentFile(t *testing.T, dir string, dq Interface) {
 	d := dq.(*diskQueue)
 	Equal(t, []string{d.fileName(d.writeFileNum)}, files)
 }
+
+// Close should fail if it can't fsync the data file
+func TestDiskQueueCloseSyncsData(t *testing.T) {
+	dq := New("test_close_syncs", t.TempDir(), 1024, 4, 1<<10, 2500, time.Hour, NewTestLogger(t))
+	Nil(t, dq.Put([]byte("test")))
+	dq.Depth() // wait for ioLoop
+	dq.(*diskQueue).writeFile.Close()
+	NotNil(t, dq.Close())
+}
