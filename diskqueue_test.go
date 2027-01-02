@@ -287,10 +287,13 @@ func TestDiskQueueEmpty(t *testing.T) {
 func TestDiskQueueEmptyAfterFailedSync(t *testing.T) {
 	dq := New("test_empty_failed_sync", t.TempDir(), 1024, 4, 1<<10, 1, time.Hour, NewTestLogger(t))
 	defer dq.Close()
-	dq.Depth() // wait for ioLoop to start
+	// the first write fails without metadata, so let it succeed before breaking sync
+	Nil(t, dq.Put([]byte("test")))
+	dq.Depth() // wait for ioLoop to sync
 
 	// a directory in place of the metadata file makes sync fail until Empty removes it
 	metaData := dq.(*diskQueue).metaDataFileName()
+	Nil(t, os.Remove(metaData))
 	Nil(t, os.Mkdir(metaData, 0700))
 	Nil(t, dq.Put([]byte("test")))
 	Nil(t, dq.Empty())
@@ -452,6 +455,139 @@ next:
 	panic("fail")
 
 done:
+}
+
+// a queue that is killed before its first sync must not lose messages
+func TestDiskQueueKilledBeforeFirstSync(t *testing.T) {
+	for _, emptied := range []bool{false, true} {
+		t.Run(fmt.Sprintf("emptied=%t", emptied), func(t *testing.T) {
+			l := NewTestLogger(t)
+			dqName := "test_disk_queue_killed" + strconv.Itoa(int(time.Now().Unix()))
+			tmpDir, err := ioutil.TempDir("", fmt.Sprintf("nsq-test-%d", time.Now().UnixNano()))
+			if err != nil {
+				panic(err)
+			}
+			defer os.RemoveAll(tmpDir)
+
+			// never syncs on its own, and is not closed before the restart
+			killed := New(dqName, tmpDir, 1<<20, 0, 1<<10, 2500, time.Hour, l)
+			defer killed.Close()
+			if emptied {
+				Nil(t, killed.Put([]byte("removed")))
+				Nil(t, killed.Empty())
+			}
+			for i := 0; i < 10; i++ {
+				Nil(t, killed.Put([]byte(strconv.Itoa(i))))
+			}
+
+			dq := New(dqName, tmpDir, 1<<20, 0, 1<<10, 2500, time.Hour, l)
+			defer dq.Close()
+			Nil(t, dq.Put([]byte("10")))
+			for i := 0; i <= 10; i++ {
+				select {
+				case msg := <-dq.ReadChan():
+					Equal(t, strconv.Itoa(i), string(msg))
+				case <-time.After(5 * time.Second):
+					t.Fatalf("message %d is lost", i)
+				}
+			}
+		})
+	}
+}
+
+// a queue that is killed again after a restart must not overwrite messages
+func TestDiskQueueKilledTwice(t *testing.T) {
+	l := NewTestLogger(t)
+	tmpDir := t.TempDir()
+	name := "test_disk_queue_killed_twice"
+
+	// neither queue syncs on its own, or is closed before the next one opens
+	for i := 0; i < 2; i++ {
+		killed := New(name, tmpDir, 1<<20, 0, 1<<10, 2500, time.Hour, l)
+		defer killed.Close()
+		Nil(t, killed.Put([]byte(strconv.Itoa(i))))
+	}
+
+	dq := New(name, tmpDir, 1<<20, 0, 1<<10, 2500, time.Hour, l)
+	defer dq.Close()
+	for i := 0; i < 2; i++ {
+		select {
+		case msg := <-dq.ReadChan():
+			Equal(t, strconv.Itoa(i), string(msg))
+		case <-time.After(5 * time.Second):
+			t.Fatalf("message %d is lost", i)
+		}
+	}
+}
+
+// a message must not be accepted if the metadata protecting it cannot be written
+func TestDiskQueuePutFailsWithoutMetaData(t *testing.T) {
+	dq := New("test_put_no_metadata", t.TempDir(), 1024, 4, 1<<10, 2500, time.Hour, NewTestLogger(t))
+	defer dq.Close()
+	dq.Depth() // wait for ioLoop to start
+
+	// a directory in place of the metadata file makes persisting it fail
+	metaData := dq.(*diskQueue).metaDataFileName()
+	Nil(t, os.Mkdir(metaData, 0700))
+	NotNil(t, dq.Put([]byte("lost")))
+	Equal(t, int64(0), dq.Depth())
+	tmpFiles, err := filepath.Glob(metaData + ".*.tmp")
+	Nil(t, err)
+	Equal(t, 0, len(tmpFiles))
+
+	Nil(t, os.Remove(metaData))
+	Nil(t, dq.Put([]byte("kept")))
+	Equal(t, []byte("kept"), <-dq.ReadChan())
+}
+
+// moving to a new file must not rely on metadata which still names the old one
+func TestDiskQueuePutFailsWhenNewFileNotSaved(t *testing.T) {
+	for _, moveBy := range []string{"roll", "empty"} {
+		t.Run(moveBy, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			// one 14 byte record per file
+			dq := New("test_new_file_not_saved", tmpDir, 20, 10, 10, 2500, time.Hour, NewTestLogger(t))
+			defer dq.Close()
+			Nil(t, dq.Put([]byte("0000000000")))
+
+			// a non-empty directory cannot be replaced, or removed by Empty
+			metaData := dq.(*diskQueue).metaDataFileName()
+			Nil(t, os.Remove(metaData))
+			Nil(t, os.MkdirAll(filepath.Join(metaData, "x"), 0700))
+			if moveBy == "empty" {
+				NotNil(t, dq.Empty())
+			}
+			NotNil(t, dq.Put([]byte("refused!!!")))
+
+			Nil(t, os.RemoveAll(metaData))
+			Nil(t, dq.Put([]byte("1111111111")))
+		})
+	}
+}
+
+// metadata which cannot be read is replaced before the first write
+func TestDiskQueueKilledWithUnreadableMetaData(t *testing.T) {
+	for _, content := range []string{"", "garbage", "0\n1,0\n"} {
+		t.Run(fmt.Sprintf("content=%q", content), func(t *testing.T) {
+			tmpDir := t.TempDir()
+			name := "test_unreadable_metadata"
+			d := &diskQueue{name: name, dataPath: tmpDir}
+			Nil(t, os.WriteFile(d.metaDataFileName(), []byte(content), 0600))
+
+			killed := New(name, tmpDir, 1<<20, 0, 1<<10, 2500, time.Hour, NewTestLogger(t))
+			defer killed.Close()
+			Nil(t, killed.Put([]byte("kept")))
+
+			dq := New(name, tmpDir, 1<<20, 0, 1<<10, 2500, time.Hour, NewTestLogger(t))
+			defer dq.Close()
+			select {
+			case msg := <-dq.ReadChan():
+				Equal(t, "kept", string(msg))
+			case <-time.After(5 * time.Second):
+				t.Fatal("message is lost")
+			}
+		})
+	}
 }
 
 func TestDiskQueueTorture(t *testing.T) {
