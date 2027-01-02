@@ -519,49 +519,25 @@ func TestDiskQueueKilledTwice(t *testing.T) {
 	}
 }
 
-// a message must not be accepted if the metadata protecting it cannot be written
-func TestDiskQueuePutFailsWithoutMetaData(t *testing.T) {
-	dq := New("test_put_no_metadata", t.TempDir(), 1024, 4, 1<<10, 2500, time.Hour, NewTestLogger(t))
-	defer dq.Close()
-	dq.Depth() // wait for ioLoop to start
+// we should find messages after a kill even if we never persisted metadata
+func TestDiskQueueKilledWithoutMetaData(t *testing.T) {
+	tmpDir := t.TempDir()
+	killed := newSmallDiskQueue(t, tmpDir)
 
 	// a directory in place of the metadata file makes persisting it fail
-	metaData := dq.(*diskQueue).metaDataFileName()
+	metaData := killed.metaDataFileName()
 	Nil(t, os.Mkdir(metaData, 0700))
-	NotNil(t, dq.Put([]byte("lost")))
-	Equal(t, int64(0), dq.Depth())
+	putN(t, killed, 1, 8) // files 0 to 2
+	NotNil(t, killed.Close())
 	tmpFiles, err := filepath.Glob(metaData + "*.tmp")
 	Nil(t, err)
 	Equal(t, 0, len(tmpFiles))
-
 	Nil(t, os.Remove(metaData))
-	Nil(t, dq.Put([]byte("kept")))
-	Equal(t, []byte("kept"), <-dq.ReadChan())
-}
 
-// moving to a new file must not rely on metadata which still names the old one
-func TestDiskQueuePutFailsWhenNewFileNotSaved(t *testing.T) {
-	for _, moveBy := range []string{"roll", "empty"} {
-		t.Run(moveBy, func(t *testing.T) {
-			tmpDir := t.TempDir()
-			// one 14 byte record per file
-			dq := New("test_new_file_not_saved", tmpDir, 20, 10, 10, 2500, time.Hour, NewTestLogger(t))
-			defer dq.Close()
-			Nil(t, dq.Put([]byte("0000000000")))
-
-			// a non-empty directory cannot be replaced, or removed by Empty
-			metaData := dq.(*diskQueue).metaDataFileName()
-			Nil(t, os.Remove(metaData))
-			Nil(t, os.MkdirAll(filepath.Join(metaData, "x"), 0700))
-			if moveBy == "empty" {
-				NotNil(t, dq.Empty())
-			}
-			NotNil(t, dq.Put([]byte("refused!!!")))
-
-			Nil(t, os.RemoveAll(metaData))
-			Nil(t, dq.Put([]byte("1111111111")))
-		})
-	}
+	dq := newSmallDiskQueue(t, tmpDir)
+	defer dq.Close()
+	Equal(t, int64(8), dq.Depth())
+	readN(t, dq, 1, 8)
 }
 
 // metadata which cannot be read is replaced before the first write
@@ -1148,5 +1124,49 @@ func TestDiskQueueRestartWithSmallerFiles(t *testing.T) {
 	dq = newSmallDiskQueue(t, tmpDir)
 	defer dq.Close()
 	readN(t, dq, 1, 20)
+	Equal(t, int64(0), dq.Depth())
+}
+
+// we shouldn't lose messages, or the right depth, no matter how often we're killed
+func TestDiskQueueKilled(t *testing.T) {
+	for _, emptied := range []bool{false, true} {
+		t.Run(fmt.Sprintf("emptied=%t", emptied), func(t *testing.T) {
+			tmpDir := t.TempDir()
+			dq := newSmallDiskQueue(t, tmpDir)
+			defer dq.Close()
+			if emptied {
+				putN(t, dq, 101, 108)
+				Nil(t, dq.Empty())
+			}
+			for i := 0; i < 4; i++ {
+				putN(t, dq, i*5+1, i*5+5)
+				// not closing the old one first is the "kill"
+				dq = newSmallDiskQueue(t, tmpDir)
+				defer dq.Close()
+				Equal(t, int64(i*5+5), dq.Depth())
+			}
+			readN(t, dq, 1, 20)
+			Equal(t, int64(0), dq.Depth())
+			assertFileNotExist(t, dq.fileName(dq.writeFileNum-1))
+		})
+	}
+}
+
+// never write over files the metadata doesn't know about, even after a gap
+func TestDiskQueueKeepsFilesAfterGap(t *testing.T) {
+	tmpDir := t.TempDir()
+	dq := newSmallDiskQueue(t, tmpDir)
+	putN(t, dq, 1, 12) // files 0 to 3
+	Nil(t, dq.Close())
+	Nil(t, os.Remove(dq.fileName(2)))
+	Nil(t, os.WriteFile(dq.metaDataFileName(), []byte("6\n0,0\n1,42\n"), 0600))
+
+	dq = newSmallDiskQueue(t, tmpDir)
+	defer dq.Close()
+	putN(t, dq, 21, 26) // files 2 and 4
+	readN(t, dq, 1, 6)
+	readN(t, dq, 21, 23)
+	readN(t, dq, 10, 12)
+	readN(t, dq, 24, 26)
 	Equal(t, int64(0), dq.Depth())
 }

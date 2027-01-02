@@ -57,6 +57,8 @@ type Interface interface {
 //
 // a few rules keep us from losing messages:
 //
+//   - on restart we continue after the last data file, because the metadata is
+//     often older than that
 //   - only the reader decides where a file ends, by reading until EOF
 //   - we persist metadata before removing the files it used to refer to
 type diskQueue struct {
@@ -81,7 +83,6 @@ type diskQueue struct {
 	syncTimeout     time.Duration // duration of time per fsync
 	exitFlag        int32
 	needSync        bool
-	hasMetaData     bool // whether the saved metadata covers the current write file
 
 	// keeps track of the position where we have read
 	// (but not yet sent over readChan)
@@ -298,12 +299,9 @@ func (d *diskQueue) closeWriteFile() {
 	}
 }
 
-// advanceWriteFile moves writes to the next file, which the saved metadata does
-// not name yet: writeOne must persist it again before writing there
 func (d *diskQueue) advanceWriteFile() {
 	d.writeFileNum++
 	d.writePos = 0
-	d.hasMetaData = false
 }
 
 // readOne performs a low level filesystem read for a single []byte,
@@ -392,6 +390,13 @@ func (d *diskQueue) writeOne(data []byte) error {
 	}
 
 	if d.writeFile == nil {
+		// never write over an existing file, it might have messages that the
+		// metadata doesn't know about
+		for d.writePos == 0 && fileSize(d.fileName(d.writeFileNum)) > 0 {
+			d.recoverFile(d.writeFileNum, 0)
+			d.writeFileNum++
+		}
+
 		curFileName := d.fileName(d.writeFileNum)
 		d.writeFile, err = os.OpenFile(curFileName, os.O_RDWR|os.O_CREATE, 0600)
 		if err != nil {
@@ -407,16 +412,6 @@ func (d *diskQueue) writeOne(data []byte) error {
 				d.writeFile = nil
 				return err
 			}
-		}
-	}
-
-	// without metadata a restarted queue does not look at existing files, so
-	// messages written before the first sync would be lost if we are killed
-	if !d.hasMetaData {
-		err = d.persistMetaData()
-		if err != nil {
-			// do not accept a message that a kill would lose
-			return fmt.Errorf("failed to persist metadata - %w", err)
 		}
 	}
 
@@ -485,11 +480,13 @@ func (d *diskQueue) sync() error {
 
 // retrieveMetaData initializes state from the filesystem
 func (d *diskQueue) retrieveMetaData() error {
-	var f *os.File
-	var err error
+	err := d.readMetaData()
+	d.recoverFiles()
+	return err
+}
 
-	fileName := d.metaDataFileName()
-	f, err = os.OpenFile(fileName, os.O_RDONLY, 0600)
+func (d *diskQueue) readMetaData() error {
+	f, err := os.OpenFile(d.metaDataFileName(), os.O_RDONLY, 0600)
 	if err != nil {
 		return err
 	}
@@ -504,12 +501,15 @@ func (d *diskQueue) retrieveMetaData() error {
 	if err != nil {
 		return err
 	}
-	d.hasMetaData = true
 	d.depth = depth
 	d.readFileNum, d.readPos = readFileNum, readPos
 	d.writeFileNum, d.writePos = writeFileNum, writePos
-	d.nextReadPos = d.readPos
+	return nil
+}
 
+// recoverFiles catches up with the data files, which are newer than the
+// metadata if we didn't exit cleanly
+func (d *diskQueue) recoverFiles() {
 	// we might not have gotten to removing these
 	d.removeFileNum = d.readFileNum
 	for d.removeFileNum > 0 && d.fileNumUsed(d.removeFileNum-1) {
@@ -520,32 +520,58 @@ func (d *diskQueue) retrieveMetaData() error {
 	if d.readFileNum > d.writeFileNum {
 		d.writeFileNum = d.readFileNum
 		d.writePos = 0
-		d.hasMetaData = false
 	}
 
-	// if the metadata was not sync'd at the last shutdown of nsqd
-	// then the actual file size might actually be larger than the writePos,
-	// in which case the safest thing to do is skip to the next file for
-	// writes, and let the reader salvage what it can from the messages in the
-	// diskqueue beyond the metadata's likely also stale readPos
-	fileName = d.fileName(d.writeFileNum)
-	fileInfo, err := os.Stat(fileName)
-	if err != nil {
-		return err
+	size := fileSize(d.fileName(d.writeFileNum))
+	if size < 0 {
+		size = 0
 	}
-	fileSize := fileInfo.Size()
-	if d.writePos < fileSize {
-		d.logf(WARN,
-			"DISKQUEUE(%s) %s metadata writePos %d < file size of %d, skipping to new file",
-			d.name, fileName, d.writePos, fileSize)
-		d.advanceWriteFile()
-		if d.writeFile != nil {
-			d.writeFile.Close()
-			d.writeFile = nil
+	last := d.writeFileNum
+	for d.fileNumUsed(last + 1) {
+		last++
+	}
+
+	if last > d.writeFileNum || size != d.writePos ||
+		(d.readFileNum == d.writeFileNum && d.readPos > d.writePos) {
+		d.logf(WARN, "DISKQUEUE(%s) metadata is behind the data files, continuing in a new file", d.name)
+		for ; d.writeFileNum <= last; d.writeFileNum++ {
+			d.recoverFile(d.writeFileNum, d.writePos)
+			d.writePos = 0
 		}
+		d.needSync = true
+	}
+	d.nextReadPos = d.readPos
+}
+
+// recoverFile adds messages that the metadata doesn't know about to depth
+func (d *diskQueue) recoverFile(fileNum int64, pos int64) {
+	f, err := os.OpenFile(d.fileName(fileNum), os.O_RDWR, 0600)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			d.logf(ERROR, "DISKQUEUE(%s) failed to recover data file - %s", d.name, err)
+		}
+		return
+	}
+	defer f.Close()
+
+	// we might have been killed before we could
+	err = f.Sync()
+	if err != nil {
+		d.logf(ERROR, "DISKQUEUE(%s) failed to sync - %s", d.name, err)
 	}
 
-	return nil
+	_, err = f.Seek(pos, 0)
+	if err != nil {
+		return
+	}
+	r := bufio.NewReader(f)
+	for {
+		_, err = d.readMessage(r)
+		if err != nil {
+			return
+		}
+		d.depth++
+	}
 }
 
 // fileNumUsed includes .bad files, we don't want to reuse their number
@@ -592,11 +618,8 @@ func (d *diskQueue) persistMetaData() error {
 	}
 	if err != nil {
 		os.Remove(tmpFileName)
-		return err
 	}
-	d.hasMetaData = true
-
-	return nil
+	return err
 }
 
 func (d *diskQueue) metaDataFileName() string {
