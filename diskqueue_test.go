@@ -3,6 +3,7 @@ package diskqueue
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"io/fs"
 	"io/ioutil"
@@ -301,6 +302,100 @@ func TestDiskQueueEmptyAfterFailedSync(t *testing.T) {
 	dq.Depth() // wait for ioLoop to finish its next iteration
 	_, err := os.Stat(metaData)
 	Equal(t, true, os.IsNotExist(err))
+}
+
+// Closing a queue must flush its data before committing the metadata, even
+// when the periodic sync has not yet run. Delete must not perform that sync.
+func TestDiskQueueCloseSyncsDataBeforeMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		delete       bool
+		failData     bool
+		failMetadata bool
+	}{
+		{name: "close"},
+		{name: "data sync fails", failData: true},
+		{name: "metadata sync fails", failMetadata: true},
+		{name: "delete", delete: true, failData: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			d := New("test_close_sync", dir, 1024, 4, 1<<10, 2500, time.Hour, NewTestLogger(t)).(*diskQueue)
+			finished := false
+			t.Cleanup(func() {
+				if !finished {
+					d.Delete()
+				}
+			})
+
+			msg := []byte("test")
+			Nil(t, d.Put(msg))
+			Equal(t, int64(1), d.Depth()) // wait for ioLoop to read ahead
+			before, err := os.ReadFile(d.metaDataFileName())
+			Nil(t, err)
+			Equal(t, int64(0), readMetaDataFile(d.metaDataFileName(), 0).depth)
+			reader, writer := d.readFile, d.writeFile
+			NotNil(t, reader)
+			NotNil(t, writer)
+
+			if tc.failData {
+				// A closed descriptor makes the real File.Sync fail, without a
+				// power-loss simulation or a filesystem-specific fault injector.
+				Nil(t, writer.Close())
+			}
+			if tc.failMetadata {
+				Nil(t, os.Remove(d.metaDataFileName()))
+				Nil(t, os.Mkdir(d.metaDataFileName(), 0700))
+			}
+
+			finished = true
+			if tc.delete {
+				err = d.Delete()
+			} else {
+				err = d.Close()
+			}
+			switch {
+			case tc.failData && !tc.delete:
+				if !errors.Is(err, os.ErrClosed) {
+					t.Errorf("Close() error = %v, want failed data sync", err)
+				}
+			case tc.failMetadata:
+				NotNil(t, err)
+			default:
+				Nil(t, err)
+			}
+			// Error paths must still close both file handles and stop the queue.
+			Nil(t, d.readFile)
+			Nil(t, d.writeFile)
+			for _, f := range []*os.File{reader, writer} {
+				_, err := f.Stat()
+				Equal(t, true, errors.Is(err, os.ErrClosed))
+			}
+			NotNil(t, d.Put(msg))
+
+			if tc.failMetadata {
+				files, err := filepath.Glob(d.metaDataFileName() + ".*.tmp")
+				Nil(t, err)
+				Equal(t, 0, len(files))
+			} else if tc.failData || tc.delete {
+				after, err := os.ReadFile(d.metaDataFileName())
+				Nil(t, err)
+				if !bytes.Equal(before, after) {
+					t.Errorf("metadata changed after %s: %q -> %q", tc.name, before, after)
+				}
+			} else {
+				Equal(t, md{depth: 1, writePos: int64(4 + len(msg))}, readMetaDataFile(d.metaDataFileName(), 0))
+				reopened := New("test_close_sync", dir, 1024, 4, 1<<10, 2500, time.Hour, NewTestLogger(t))
+				defer reopened.Close()
+				select {
+				case saved := <-reopened.ReadChan():
+					Equal(t, msg, saved)
+				case <-time.After(5 * time.Second):
+					t.Fatal("message not readable after successful Close")
+				}
+			}
+		})
+	}
 }
 
 func TestDiskQueueCorruption(t *testing.T) {
