@@ -53,6 +53,13 @@ type Interface interface {
 	Empty() error
 }
 
+// we retry every retryInterval when we can't open something, and give up
+// on a data file after maxOpenRetries
+var (
+	retryInterval  = time.Second
+	maxOpenRetries = 60
+)
+
 // diskQueue implements a filesystem backed FIFO queue
 //
 // a few rules keep us from losing messages:
@@ -306,6 +313,9 @@ func (d *diskQueue) endWriteFile() {
 	}
 }
 
+// openError means we couldn't open a file, which doesn't mean it's corrupt
+type openError struct{ error }
+
 // readOne performs a low level filesystem read for a single []byte,
 // it returns io.EOF when there's nothing left in the file
 func (d *diskQueue) readOne() ([]byte, error) {
@@ -313,7 +323,10 @@ func (d *diskQueue) readOne() ([]byte, error) {
 		curFileName := d.fileName(d.readFileNum)
 		f, err := os.OpenFile(curFileName, os.O_RDONLY, 0600)
 		if err != nil {
-			return nil, err
+			if os.IsNotExist(err) {
+				return nil, err
+			}
+			return nil, openError{err}
 		}
 
 		d.logf(INFO, "DISKQUEUE(%s): readOne() opened %s", d.name, curFileName)
@@ -322,7 +335,7 @@ func (d *diskQueue) readOne() ([]byte, error) {
 			_, err = f.Seek(d.readPos, 0)
 			if err != nil {
 				f.Close()
-				return nil, err
+				return nil, openError{err}
 			}
 		}
 
@@ -637,14 +650,23 @@ func (d *diskQueue) fileName(fileNum int64) string {
 	return fmt.Sprintf(path.Join(d.dataPath, "%s.diskqueue.%06d.dat"), d.name, fileNum)
 }
 
-// nextReadFile moves on to the next file after readOne returned err
-func (d *diskQueue) nextReadFile(err error) {
+// nextReadFile moves on to the next file after readOne returned err, or
+// returns false if we should retry the current one
+func (d *diskQueue) nextReadFile(err error, retries int) bool {
 	// the writer has moved on and we've read everything
 	consumed := err == io.EOF && d.readFileNum < d.writeFileNum
 
 	if !consumed {
 		d.logf(ERROR, "DISKQUEUE(%s) reading at %d of %s - %s",
 			d.name, d.readPos, d.fileName(d.readFileNum), err)
+
+		if _, ok := err.(openError); ok {
+			// if we can't persist metadata either then it's not just this file,
+			// and we wouldn't be able to open the next one
+			if retries < maxOpenRetries || d.sync() != nil {
+				return false
+			}
+		}
 
 		if d.readFileNum == d.writeFileNum {
 			// if you can't properly read from the current write file it's safe to
@@ -664,6 +686,9 @@ func (d *diskQueue) nextReadFile(err error) {
 			d.logf(ERROR,
 				"DISKQUEUE(%s) failed to rename bad diskqueue file %s to %s - %s",
 				d.name, badFn, badRenameFn, err)
+			if !os.IsNotExist(err) {
+				return false
+			}
 		}
 	}
 
@@ -673,6 +698,7 @@ func (d *diskQueue) nextReadFile(err error) {
 
 	// sync every time we start reading from a new file
 	d.needSync = true
+	return true
 }
 
 // ioLoop provides the backend for exposing a go channel (via ReadChan())
@@ -689,6 +715,8 @@ func (d *diskQueue) ioLoop() {
 	var count int64
 	var r chan []byte
 	var p chan []byte
+	var retries int
+	var retryChan <-chan time.Time // non-nil while we're waiting to retry
 
 	syncTicker := time.NewTicker(d.syncTimeout)
 
@@ -706,24 +734,31 @@ func (d *diskQueue) ioLoop() {
 			count = 0
 		}
 
+		r = nil
+		p = nil
 		if d.readFileNum < d.writeFileNum || d.readPos < d.writePos {
-			if d.nextReadPos == d.readPos {
+			if d.nextReadPos == d.readPos && retryChan == nil {
 				dataRead, err = d.readOne()
 				if err != nil {
-					d.nextReadFile(err)
+					if d.nextReadFile(err, retries) {
+						retries = 0
+					} else {
+						retries++
+						retryChan = time.After(retryInterval)
+					}
 					continue
 				}
+				retries = 0
 			}
-			r = d.readChan
-			p = d.peekChan
+			if d.nextReadPos > d.readPos {
+				r = d.readChan
+				p = d.peekChan
+			}
 		} else if d.depth != 0 {
 			d.logf(ERROR, "DISKQUEUE(%s) depth is %d at the tail, resetting to 0", d.name, d.depth)
 			d.depth = 0
 			d.needSync = true
 			continue
-		} else {
-			r = nil
-			p = nil
 		}
 
 		select {
@@ -738,9 +773,13 @@ func (d *diskQueue) ioLoop() {
 		case <-d.emptyChan:
 			d.emptyResponseChan <- d.empty()
 			count = 0
+			retries = 0
+			retryChan = nil
 		case dataWrite := <-d.writeChan:
 			count++
 			d.writeResponseChan <- d.writeOne(dataWrite)
+		case <-retryChan:
+			retryChan = nil
 		case <-syncTicker.C:
 			if count == 0 {
 				// avoid sync when there's no activity

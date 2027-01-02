@@ -1115,6 +1115,24 @@ func readN(t *testing.T, dq Interface, first int, last int) {
 	}
 }
 
+func setRetries(t *testing.T, interval time.Duration, max int) {
+	oldInterval, oldMax := retryInterval, maxOpenRetries
+	retryInterval, maxOpenRetries = interval, max
+	t.Cleanup(func() { retryInterval, maxOpenRetries = oldInterval, oldMax })
+}
+
+// breakFile makes opening fn fail, even for root, but not because it's missing
+func breakFile(t *testing.T, fn string) (repair func()) {
+	Nil(t, os.Rename(fn, fn+".moved"))
+	err := os.Symlink(fn, fn)
+	if err != nil {
+		t.Skip(err)
+	}
+	return func() {
+		Nil(t, os.Rename(fn+".moved", fn))
+	}
+}
+
 func TestDiskQueueRestartWithSmallerFiles(t *testing.T) {
 	tmpDir := t.TempDir()
 	dq := New("test", tmpDir, 1000, 10, 10, 2500, time.Hour, NewTestLogger(t))
@@ -1166,6 +1184,32 @@ func TestDiskQueueFailedWrite(t *testing.T) {
 	readN(t, dq, 1, 2)
 	putN(t, dq, 3, 4)
 	readN(t, dq, 3, 4)
+	Equal(t, int64(0), dq.Depth())
+}
+
+func TestDiskQueueOpenFails(t *testing.T) {
+	setRetries(t, time.Millisecond, 1<<30)
+	dq := newSmallDiskQueue(t, t.TempDir())
+	defer dq.Close()
+	putN(t, dq, 1, 9)
+	repair := breakFile(t, dq.fileName(1))
+	readN(t, dq, 1, 3)
+	time.Sleep(10 * time.Millisecond)
+	Equal(t, int64(6), dq.Depth())
+	repair()
+	readN(t, dq, 4, 9)
+}
+
+func TestDiskQueueOpenAlwaysFails(t *testing.T) {
+	setRetries(t, time.Millisecond, 3)
+	dq := newSmallDiskQueue(t, t.TempDir())
+	defer dq.Close()
+	putN(t, dq, 1, 9)
+	breakFile(t, dq.fileName(1))
+	readN(t, dq, 1, 3)
+	readN(t, dq, 7, 9)
+	_, err := os.Lstat(dq.fileName(1) + ".bad")
+	Nil(t, err)
 	Equal(t, int64(0), dq.Depth())
 }
 
