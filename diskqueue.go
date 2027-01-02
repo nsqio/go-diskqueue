@@ -7,9 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/rand"
 	"os"
 	"path"
+	"strings"
 	"sync"
 	"time"
 )
@@ -54,10 +54,22 @@ type Interface interface {
 	Empty() error
 }
 
-// returned by readOne when it moved past a consumed file without reading
-var errReadFileConsumed = errors.New("read file consumed")
+// we retry every retryInterval when we can't open something, and give up
+// on a data file after maxOpenRetries
+var (
+	retryInterval  = time.Second
+	maxOpenRetries = 60
+)
 
 // diskQueue implements a filesystem backed FIFO queue
+//
+// a few rules keep us from losing messages:
+//
+//   - on restart we continue after the last data file, because the metadata is
+//     often older than that
+//   - only the reader decides where a file ends, by reading until EOF
+//   - we persist metadata before removing the files it used to refer to
+//   - after a failed write or fsync we never write to that file again
 type diskQueue struct {
 	// 64bit atomic vars need to be first for proper alignment on 32bit platforms
 
@@ -71,22 +83,23 @@ type diskQueue struct {
 	sync.RWMutex
 
 	// instantiation time metadata
-	name                string
-	dataPath            string
-	maxBytesPerFile     int64 // cannot change once created
-	maxBytesPerFileRead int64
-	minMsgSize          int32
-	maxMsgSize          int32
-	syncEvery           int64         // number of writes per fsync
-	syncTimeout         time.Duration // duration of time per fsync
-	exitFlag            int32
-	needSync            bool
-	hasMetaData         bool // whether the saved metadata covers the current write file
+	name            string
+	dataPath        string
+	maxBytesPerFile int64 // cannot change once created
+	minMsgSize      int32
+	maxMsgSize      int32
+	syncEvery       int64         // number of writes per fsync
+	syncTimeout     time.Duration // duration of time per fsync
+	exitFlag        int32
+	needSync        bool
+	loadErr         error // non-nil until we can load our state from disk
 
 	// keeps track of the position where we have read
 	// (but not yet sent over readChan)
-	nextReadPos     int64
-	nextReadFileNum int64
+	nextReadPos int64
+
+	// the oldest data file we haven't removed yet
+	removeFileNum int64
 
 	readFile  *os.File
 	writeFile *os.File
@@ -143,10 +156,7 @@ func New(name string, dataPath string, maxBytesPerFile int64,
 	}
 
 	// no need to lock here, nothing else could possibly be touching this instance
-	err := d.retrieveMetaData()
-	if err != nil && !os.IsNotExist(err) {
-		d.logf(ERROR, "DISKQUEUE(%s) failed to retrieveMetaData - %s", d.name, err)
-	}
+	d.load()
 
 	go d.ioLoop()
 	return &d
@@ -186,13 +196,10 @@ func (d *diskQueue) Put(data []byte) error {
 
 // Close cleans up the queue and persists metadata
 func (d *diskQueue) Close() error {
-	err := d.exit(false)
-	if err != nil {
-		return err
-	}
-	return d.sync()
+	return d.exit(false)
 }
 
+// Delete closes the queue and removes its files
 func (d *diskQueue) Delete() error {
 	return d.exit(true)
 }
@@ -215,17 +222,16 @@ func (d *diskQueue) exit(deleted bool) error {
 
 	close(d.depthChan)
 
-	if d.readFile != nil {
-		d.readFile.Close()
-		d.readFile = nil
+	var err error
+	if !deleted {
+		err = d.sync()
 	}
-
-	if d.writeFile != nil {
-		d.writeFile.Close()
-		d.writeFile = nil
+	d.closeReadFile()
+	d.closeWriteFile()
+	if deleted {
+		err = d.deleteAllFiles()
 	}
-
-	return nil
+	return err
 }
 
 // Empty destructively clears out any pending data in the queue
@@ -244,164 +250,147 @@ func (d *diskQueue) Empty() error {
 	return <-d.emptyResponseChan
 }
 
-func (d *diskQueue) deleteAllFiles() error {
-	err := d.skipToNextRWFile()
-
-	innerErr := os.Remove(d.metaDataFileName())
-	if innerErr != nil && !os.IsNotExist(innerErr) {
-		d.logf(ERROR, "DISKQUEUE(%s) failed to remove metadata file - %s", d.name, innerErr)
-		return innerErr
+// empty skips past everything we've written, sync then removes the files
+func (d *diskQueue) empty() error {
+	if d.loadErr != nil {
+		return d.loadErr
 	}
-	// a pending sync would recreate the metadata file
-	d.needSync = false
 
+	d.closeReadFile()
+	d.endWriteFile()
+	if d.removeFileNum == d.writeFileNum {
+		return nil
+	}
+
+	d.readFileNum = d.writeFileNum
+	d.readPos = 0
+	d.nextReadPos = 0
+	d.depth = 0
+
+	d.needSync = true
+	err := d.sync()
+	if err == nil && d.removeFileNum < d.readFileNum {
+		err = errors.New("failed to remove data files")
+	}
 	return err
 }
 
-func (d *diskQueue) skipToNextRWFile() error {
-	var err error
+func (d *diskQueue) deleteAllFiles() error {
+	if d.loadErr != nil {
+		return d.loadErr
+	}
 
+	// metadata goes last, so that we know where we were if this fails
+	for ; d.removeFileNum <= d.writeFileNum; d.removeFileNum++ {
+		err := os.Remove(d.fileName(d.removeFileNum))
+		if err != nil && !os.IsNotExist(err) {
+			d.logf(ERROR, "DISKQUEUE(%s) failed to remove data file - %s", d.name, err)
+			return err
+		}
+	}
+
+	err := os.Remove(d.metaDataFileName())
+	if err != nil && !os.IsNotExist(err) {
+		d.logf(ERROR, "DISKQUEUE(%s) failed to remove metadata file - %s", d.name, err)
+		return err
+	}
+	return nil
+}
+
+func (d *diskQueue) closeReadFile() {
 	if d.readFile != nil {
 		d.readFile.Close()
 		d.readFile = nil
 	}
+}
 
+func (d *diskQueue) closeWriteFile() {
 	if d.writeFile != nil {
 		d.writeFile.Close()
 		d.writeFile = nil
 	}
+}
 
-	for i := d.readFileNum; i <= d.writeFileNum; i++ {
-		fn := d.fileName(i)
-		innerErr := os.Remove(fn)
-		if innerErr != nil && !os.IsNotExist(innerErr) {
-			d.logf(ERROR, "DISKQUEUE(%s) failed to remove data file - %s", d.name, innerErr)
-			err = innerErr
-		}
+// endWriteFile closes writeFile so that the next write goes to a new file
+func (d *diskQueue) endWriteFile() {
+	d.closeWriteFile()
+	if d.writePos > 0 {
+		d.writeFileNum++
+		d.writePos = 0
 	}
-
-	d.advanceWriteFile()
-	d.readFileNum = d.writeFileNum
-	d.readPos = 0
-	d.nextReadFileNum = d.writeFileNum
-	d.nextReadPos = 0
-	d.depth = 0
-
-	return err
 }
 
-// advanceWriteFile moves writes to the next file, which the saved metadata does
-// not name yet: writeOne must persist it again before writing there
-func (d *diskQueue) advanceWriteFile() {
-	d.writeFileNum++
-	d.writePos = 0
-	d.hasMetaData = false
-}
+// openError means we couldn't open a file, which doesn't mean it's corrupt
+type openError struct{ error }
 
-// readOne performs a low level filesystem read for a single []byte
-// while advancing read positions and rolling files, if necessary
+// readOne performs a low level filesystem read for a single []byte,
+// it returns io.EOF when there's nothing left in the file
 func (d *diskQueue) readOne() ([]byte, error) {
-	var err error
-	var msgSize int32
-
 	if d.readFile == nil {
 		curFileName := d.fileName(d.readFileNum)
-		d.readFile, err = os.OpenFile(curFileName, os.O_RDONLY, 0600)
+		f, err := os.OpenFile(curFileName, os.O_RDONLY, 0600)
 		if err != nil {
-			return nil, err
+			if os.IsNotExist(err) {
+				return nil, err
+			}
+			return nil, openError{err}
 		}
 
 		d.logf(INFO, "DISKQUEUE(%s): readOne() opened %s", d.name, curFileName)
 
 		if d.readPos > 0 {
-			_, err = d.readFile.Seek(d.readPos, 0)
+			_, err = f.Seek(d.readPos, 0)
 			if err != nil {
-				d.readFile.Close()
-				d.readFile = nil
-				return nil, err
+				f.Close()
+				return nil, openError{err}
 			}
 		}
 
-		// for "complete" files (i.e. not the "current" file), maxBytesPerFileRead
-		// should be initialized to the file's size, or default to maxBytesPerFile
-		d.maxBytesPerFileRead = d.maxBytesPerFile
-		if d.readFileNum < d.writeFileNum {
-			stat, err := d.readFile.Stat()
-			if err == nil {
-				d.maxBytesPerFileRead = stat.Size()
-			}
-		}
-
-		d.reader = bufio.NewReader(d.readFile)
+		d.readFile = f
+		d.reader = bufio.NewReader(f)
 	}
 
-	// the writer can roll to a new file after we've already consumed the last
-	// message of this one, so the rotation check below never saw its final size
-	if d.readFileNum < d.writeFileNum && d.readPos > 0 && d.readPos == d.maxBytesPerFileRead {
-		d.readFile.Close()
-		d.readFile = nil
-
-		d.removeReadFile(d.readFileNum)
-		d.readFileNum++
-		d.readPos = 0
-		d.nextReadFileNum = d.readFileNum
-		d.nextReadPos = 0
-		d.checkTailCorruption(d.depth)
-
-		// there may be nothing left to read, and a sync is now pending
-		return nil, errReadFileConsumed
-	}
-
-	err = binary.Read(d.reader, binary.BigEndian, &msgSize)
+	readBuf, err := d.readMessage(d.reader)
 	if err != nil {
-		d.readFile.Close()
-		d.readFile = nil
+		d.closeReadFile()
+		return nil, err
+	}
+
+	// we only advance nextReadPos because we have not yet sent this to consumers
+	// (where readPos will actually be advanced)
+	d.nextReadPos = d.readPos + int64(4+len(readBuf))
+	return readBuf, nil
+}
+
+func (d *diskQueue) readMessage(r io.Reader) ([]byte, error) {
+	var msgSize int32
+	err := binary.Read(r, binary.BigEndian, &msgSize)
+	if err != nil {
 		return nil, err
 	}
 
 	if msgSize < d.minMsgSize || msgSize > d.maxMsgSize {
 		// this file is corrupt and we have no reasonable guarantee on
 		// where a new message should begin
-		d.readFile.Close()
-		d.readFile = nil
 		return nil, fmt.Errorf("invalid message read size (%d)", msgSize)
 	}
 
 	readBuf := make([]byte, msgSize)
-	_, err = io.ReadFull(d.reader, readBuf)
-	if err != nil {
-		d.readFile.Close()
-		d.readFile = nil
-		return nil, err
+	_, err = io.ReadFull(r, readBuf)
+	if err == io.EOF {
+		err = io.ErrUnexpectedEOF
 	}
-
-	totalBytes := int64(4 + msgSize)
-
-	// we only advance next* because we have not yet sent this to consumers
-	// (where readFileNum, readPos will actually be advanced)
-	d.nextReadPos = d.readPos + totalBytes
-	d.nextReadFileNum = d.readFileNum
-
-	// we only consider rotating if we're reading a "complete" file
-	// and since we cannot know the size at which it was rotated, we
-	// rely on maxBytesPerFileRead rather than maxBytesPerFile
-	if d.readFileNum <= d.writeFileNum && d.nextReadPos >= d.maxBytesPerFileRead {
-		if d.readFile != nil {
-			d.readFile.Close()
-			d.readFile = nil
-		}
-
-		d.nextReadFileNum++
-		d.nextReadPos = 0
-	}
-
-	return readBuf, nil
+	return readBuf, err
 }
 
 // writeOne performs a low level filesystem write for a single []byte
 // while advancing write positions and rolling files, if necessary
 func (d *diskQueue) writeOne(data []byte) error {
 	var err error
+
+	if d.loadErr != nil {
+		return d.loadErr
+	}
 
 	dataLen := int32(len(data))
 	totalBytes := int64(4 + dataLen)
@@ -412,51 +401,37 @@ func (d *diskQueue) writeOne(data []byte) error {
 
 	// will not wrap-around if maxBytesPerFile + maxMsgSize < Int64Max
 	if d.writePos > 0 && d.writePos+totalBytes > d.maxBytesPerFile {
-		if d.readFileNum == d.writeFileNum {
-			d.maxBytesPerFileRead = d.writePos
-		}
-
-		d.advanceWriteFile()
-
 		// sync every time we start writing to a new file
-		err = d.sync()
-		if err != nil {
-			d.logf(ERROR, "DISKQUEUE(%s) failed to sync - %s", d.name, err)
-		}
-
-		if d.writeFile != nil {
-			d.writeFile.Close()
-			d.writeFile = nil
-		}
+		d.trySync()
+		d.endWriteFile()
 	}
 
 	if d.writeFile == nil {
+		// never write over an existing file, it might have messages that the
+		// metadata doesn't know about
+		for d.writePos == 0 && fileSize(d.fileName(d.writeFileNum)) > 0 {
+			d.recoverFile(d.writeFileNum, 0)
+			d.writeFileNum++
+		}
+
 		curFileName := d.fileName(d.writeFileNum)
-		d.writeFile, err = os.OpenFile(curFileName, os.O_RDWR|os.O_CREATE, 0600)
+		f, err := os.OpenFile(curFileName, os.O_RDWR|os.O_CREATE, 0600)
 		if err != nil {
+			d.endWriteFile()
 			return err
 		}
 
 		d.logf(INFO, "DISKQUEUE(%s): writeOne() opened %s", d.name, curFileName)
 
 		if d.writePos > 0 {
-			_, err = d.writeFile.Seek(d.writePos, 0)
+			_, err = f.Seek(d.writePos, 0)
 			if err != nil {
-				d.writeFile.Close()
-				d.writeFile = nil
+				f.Close()
+				d.endWriteFile()
 				return err
 			}
 		}
-	}
-
-	// without metadata a restarted queue does not look at existing files, so
-	// messages written before the first sync would be lost if we are killed
-	if !d.hasMetaData {
-		err = d.persistMetaData()
-		if err != nil {
-			// do not accept a message that a kill would lose
-			return fmt.Errorf("failed to persist metadata - %w", err)
-		}
+		d.writeFile = f
 	}
 
 	d.writeBuf.Reset()
@@ -473,8 +448,10 @@ func (d *diskQueue) writeOne(data []byte) error {
 	// only write to the file once
 	_, err = d.writeFile.Write(d.writeBuf.Bytes())
 	if err != nil {
-		d.writeFile.Close()
-		d.writeFile = nil
+		// don't leave part of a message behind
+		d.writeFile.Truncate(d.writePos)
+		d.trySync()
+		d.endWriteFile()
 		return err
 	}
 
@@ -484,33 +461,91 @@ func (d *diskQueue) writeOne(data []byte) error {
 	return err
 }
 
-// sync fsyncs the current writeFile and persists metadata
+// trySync logs a failed sync and leaves it pending for ioLoop to retry
+func (d *diskQueue) trySync() {
+	d.needSync = true
+	err := d.sync()
+	if err != nil {
+		d.logf(ERROR, "DISKQUEUE(%s) failed to sync - %s", d.name, err)
+	}
+}
+
+// sync fsyncs the current writeFile, persists metadata, and removes
+// consumed files
 func (d *diskQueue) sync() error {
+	if d.loadErr != nil {
+		return d.loadErr
+	}
+
 	if d.writeFile != nil {
 		err := d.writeFile.Sync()
 		if err != nil {
-			d.writeFile.Close()
-			d.writeFile = nil
+			// retrying can succeed without having written the data, so don't
+			// use this file again
+			d.endWriteFile()
 			return err
 		}
 	}
 
 	err := d.persistMetaData()
+	if err != nil && d.removeFileNum < d.readFileNum {
+		// the disk might be full, and we can't remove consumed files before
+		// persisting metadata, but we can free up their space
+		for i := d.removeFileNum; i < d.readFileNum; i++ {
+			os.Truncate(d.fileName(i), 0)
+		}
+		err = d.persistMetaData()
+	}
 	if err != nil {
 		return err
+	}
+
+	for ; d.removeFileNum < d.readFileNum; d.removeFileNum++ {
+		err = os.Remove(d.fileName(d.removeFileNum))
+		if err != nil && !os.IsNotExist(err) {
+			// we'll try again on the next sync
+			d.logf(ERROR, "DISKQUEUE(%s) failed to remove data file - %s", d.name, err)
+			break
+		}
 	}
 
 	d.needSync = false
 	return nil
 }
 
+func (d *diskQueue) load() {
+	d.loadErr = d.retrieveMetaData()
+	if d.loadErr != nil {
+		d.logf(ERROR, "DISKQUEUE(%s) failed to retrieveMetaData - %s", d.name, d.loadErr)
+	}
+}
+
 // retrieveMetaData initializes state from the filesystem
 func (d *diskQueue) retrieveMetaData() error {
-	var f *os.File
-	var err error
+	last := int64(-1)
+	metaErr := d.readMetaData()
+	if metaErr != nil {
+		first, l, err := d.findFiles()
+		if err != nil {
+			return err
+		}
+		last = l
+		d.depth = 0
+		d.readFileNum, d.readPos = first, 0
+		d.writeFileNum, d.writePos = first, 0
+	}
+	d.recoverFiles(last)
 
-	fileName := d.metaDataFileName()
-	f, err = os.OpenFile(fileName, os.O_RDONLY, 0600)
+	if metaErr != nil && !os.IsNotExist(metaErr) {
+		d.logf(ERROR, "DISKQUEUE(%s) failed to read metadata, rebuilt from the data files - %s", d.name, metaErr)
+		// otherwise we might be able to read the old metadata next time
+		return d.persistMetaData()
+	}
+	return nil
+}
+
+func (d *diskQueue) readMetaData() error {
+	f, err := os.OpenFile(d.metaDataFileName(), os.O_RDONLY, 0600)
 	if err != nil {
 		return err
 	}
@@ -525,36 +560,136 @@ func (d *diskQueue) retrieveMetaData() error {
 	if err != nil {
 		return err
 	}
-	d.hasMetaData = true
 	d.depth = depth
 	d.readFileNum, d.readPos = readFileNum, readPos
 	d.writeFileNum, d.writePos = writeFileNum, writePos
-	d.nextReadFileNum = d.readFileNum
-	d.nextReadPos = d.readPos
+	return nil
+}
 
-	// if the metadata was not sync'd at the last shutdown of nsqd
-	// then the actual file size might actually be larger than the writePos,
-	// in which case the safest thing to do is skip to the next file for
-	// writes, and let the reader salvage what it can from the messages in the
-	// diskqueue beyond the metadata's likely also stale readPos
-	fileName = d.fileName(d.writeFileNum)
-	fileInfo, err := os.Stat(fileName)
-	if err != nil {
-		return err
+// findFiles returns the first data file and the last number in use, for when
+// we have no metadata (without data files, first is the next unused number)
+func (d *diskQueue) findFiles() (first int64, last int64, err error) {
+	dir, metaName := path.Split(d.metaDataFileName())
+	prefix := strings.TrimSuffix(metaName, "meta.dat")
+
+	first, last = -1, -1
+	f, err := os.OpenFile(path.Clean(dir), os.O_RDONLY, 0600)
+	if os.IsNotExist(err) {
+		return 0, -1, nil
 	}
-	fileSize := fileInfo.Size()
-	if d.writePos < fileSize {
-		d.logf(WARN,
-			"DISKQUEUE(%s) %s metadata writePos %d < file size of %d, skipping to new file",
-			d.name, fileName, d.writePos, fileSize)
-		d.advanceWriteFile()
-		if d.writeFile != nil {
-			d.writeFile.Close()
-			d.writeFile = nil
+	if err != nil {
+		return first, last, err
+	}
+	defer f.Close()
+	names, err := f.Readdirnames(-1)
+	if err != nil {
+		return first, last, err
+	}
+
+	for _, name := range names {
+		if !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		var n int64
+		fmt.Sscanf(name[len(prefix):], "%d", &n)
+		dataName := path.Base(d.fileName(n))
+		if name != dataName && name != dataName+".bad" {
+			continue // metadata, or another queue with a similar name
+		}
+		if n > last {
+			last = n
+		}
+		if name == dataName && (first < 0 || n < first) {
+			first = n
 		}
 	}
+	if first < 0 {
+		first = last + 1
+	}
+	return first, last, nil
+}
 
-	return nil
+// recoverFiles catches up with the data files, which are newer than the
+// metadata if we didn't exit cleanly
+func (d *diskQueue) recoverFiles(last int64) {
+	// we might not have gotten to removing these
+	d.removeFileNum = d.readFileNum
+	for d.removeFileNum > 0 && d.fileNumUsed(d.removeFileNum-1) {
+		d.removeFileNum--
+	}
+
+	// older versions can leave the reader one file ahead of the writer
+	if d.readFileNum > d.writeFileNum {
+		d.writeFileNum = d.readFileNum
+		d.writePos = 0
+	}
+
+	size := fileSize(d.fileName(d.writeFileNum))
+	if size < 0 {
+		size = 0
+	}
+	if last < d.writeFileNum {
+		last = d.writeFileNum
+	}
+	for d.fileNumUsed(last + 1) {
+		last++
+	}
+
+	if last > d.writeFileNum || size != d.writePos ||
+		(d.readFileNum == d.writeFileNum && d.readPos > d.writePos) {
+		d.logf(WARN, "DISKQUEUE(%s) metadata is behind the data files, continuing in a new file", d.name)
+		for ; d.writeFileNum <= last; d.writeFileNum++ {
+			d.recoverFile(d.writeFileNum, d.writePos)
+			d.writePos = 0
+		}
+		d.needSync = true
+	}
+	d.nextReadPos = d.readPos
+}
+
+// recoverFile adds messages that the metadata doesn't know about to depth
+func (d *diskQueue) recoverFile(fileNum int64, pos int64) {
+	f, err := os.OpenFile(d.fileName(fileNum), os.O_RDWR, 0600)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			d.logf(ERROR, "DISKQUEUE(%s) failed to recover data file - %s", d.name, err)
+		}
+		return
+	}
+	defer f.Close()
+
+	// we might have been killed before we could
+	err = f.Sync()
+	if err != nil {
+		d.logf(ERROR, "DISKQUEUE(%s) failed to sync - %s", d.name, err)
+	}
+
+	_, err = f.Seek(pos, 0)
+	if err != nil {
+		return
+	}
+	r := bufio.NewReader(f)
+	for {
+		_, err = d.readMessage(r)
+		if err != nil {
+			return
+		}
+		d.depth++
+	}
+}
+
+// fileNumUsed includes .bad files, we don't want to reuse their number
+func (d *diskQueue) fileNumUsed(fileNum int64) bool {
+	fn := d.fileName(fileNum)
+	return fileSize(fn) >= 0 || fileSize(fn+".bad") >= 0
+}
+
+func fileSize(fileName string) int64 {
+	fi, err := os.Stat(fileName)
+	if err != nil {
+		return -1
+	}
+	return fi.Size()
 }
 
 // persistMetaData atomically writes state to the filesystem
@@ -563,10 +698,10 @@ func (d *diskQueue) persistMetaData() error {
 	var err error
 
 	fileName := d.metaDataFileName()
-	tmpFileName := fmt.Sprintf("%s.%d.tmp", fileName, rand.Int())
+	tmpFileName := fileName + ".tmp"
 
 	// write to tmp file
-	f, err = os.OpenFile(tmpFileName, os.O_RDWR|os.O_CREATE, 0600)
+	f, err = os.OpenFile(tmpFileName, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
 	if err != nil {
 		return err
 	}
@@ -587,11 +722,8 @@ func (d *diskQueue) persistMetaData() error {
 	}
 	if err != nil {
 		os.Remove(tmpFileName)
-		return err
 	}
-	d.hasMetaData = true
-
-	return nil
+	return err
 }
 
 func (d *diskQueue) metaDataFileName() string {
@@ -602,107 +734,55 @@ func (d *diskQueue) fileName(fileNum int64) string {
 	return fmt.Sprintf(path.Join(d.dataPath, "%s.diskqueue.%06d.dat"), d.name, fileNum)
 }
 
-func (d *diskQueue) checkTailCorruption(depth int64) {
-	if d.readFileNum < d.writeFileNum || d.readPos < d.writePos {
-		return
-	}
+// nextReadFile moves on to the next file after readOne returned err, or
+// returns false if we should retry the current one
+func (d *diskQueue) nextReadFile(err error, retries int) bool {
+	// the writer has moved on and we've read everything
+	consumed := err == io.EOF && d.readFileNum < d.writeFileNum
 
-	// we've reached the end of the diskqueue
-	// if depth isn't 0 something went wrong
-	if depth != 0 {
-		if depth < 0 {
-			d.logf(ERROR,
-				"DISKQUEUE(%s) negative depth at tail (%d), metadata corruption, resetting 0...",
-				d.name, depth)
-		} else if depth > 0 {
-			d.logf(ERROR,
-				"DISKQUEUE(%s) positive depth at tail (%d), data loss, resetting 0...",
-				d.name, depth)
-		}
-		// force set depth 0
-		d.depth = 0
-		d.needSync = true
-	}
+	if !consumed {
+		d.logf(ERROR, "DISKQUEUE(%s) reading at %d of %s - %s",
+			d.name, d.readPos, d.fileName(d.readFileNum), err)
 
-	if d.readFileNum != d.writeFileNum || d.readPos != d.writePos {
-		if d.readFileNum > d.writeFileNum {
-			d.logf(ERROR,
-				"DISKQUEUE(%s) readFileNum > writeFileNum (%d > %d), corruption, skipping to next writeFileNum and resetting 0...",
-				d.name, d.readFileNum, d.writeFileNum)
+		if _, ok := err.(openError); ok {
+			// if we can't persist metadata either then it's not just this file,
+			// and we wouldn't be able to open the next one
+			if retries < maxOpenRetries || d.sync() != nil {
+				return false
+			}
 		}
 
-		if d.readPos > d.writePos {
+		if d.readFileNum == d.writeFileNum {
+			// if you can't properly read from the current write file it's safe to
+			// assume that something is fucked and we should skip the current file too
+			d.endWriteFile()
+		}
+
+		badFn := d.fileName(d.readFileNum)
+		badRenameFn := badFn + ".bad"
+
+		d.logf(WARN,
+			"DISKQUEUE(%s) jump to next file and saving bad file as %s",
+			d.name, badRenameFn)
+
+		err = os.Rename(badFn, badRenameFn)
+		if err != nil {
 			d.logf(ERROR,
-				"DISKQUEUE(%s) readPos > writePos (%d > %d), corruption, skipping to next writeFileNum and resetting 0...",
-				d.name, d.readPos, d.writePos)
+				"DISKQUEUE(%s) failed to rename bad diskqueue file %s to %s - %s",
+				d.name, badFn, badRenameFn, err)
+			if !os.IsNotExist(err) {
+				return false
+			}
 		}
-
-		d.skipToNextRWFile()
-		d.needSync = true
-	}
-}
-
-func (d *diskQueue) moveForward() {
-	oldReadFileNum := d.readFileNum
-	d.readFileNum = d.nextReadFileNum
-	d.readPos = d.nextReadPos
-	d.depth -= 1
-
-	// see if we need to clean up the old file
-	if oldReadFileNum != d.nextReadFileNum {
-		d.removeReadFile(oldReadFileNum)
-	}
-
-	d.checkTailCorruption(d.depth)
-}
-
-// removeReadFile deletes a data file that has been completely consumed
-func (d *diskQueue) removeReadFile(fileNum int64) {
-	// sync every time we start reading from a new file
-	d.needSync = true
-
-	fn := d.fileName(fileNum)
-	err := os.Remove(fn)
-	if err != nil {
-		d.logf(ERROR, "DISKQUEUE(%s) failed to Remove(%s) - %s", d.name, fn, err)
-	}
-}
-
-func (d *diskQueue) handleReadError() {
-	// jump to the next read file and rename the current (bad) file
-	if d.readFileNum == d.writeFileNum {
-		// if you can't properly read from the current write file it's safe to
-		// assume that something is fucked and we should skip the current file too
-		if d.writeFile != nil {
-			d.writeFile.Close()
-			d.writeFile = nil
-		}
-		d.advanceWriteFile()
-	}
-
-	badFn := d.fileName(d.readFileNum)
-	badRenameFn := badFn + ".bad"
-
-	d.logf(WARN,
-		"DISKQUEUE(%s) jump to next file and saving bad file as %s",
-		d.name, badRenameFn)
-
-	err := os.Rename(badFn, badRenameFn)
-	if err != nil {
-		d.logf(ERROR,
-			"DISKQUEUE(%s) failed to rename bad diskqueue file %s to %s",
-			d.name, badFn, badRenameFn)
 	}
 
 	d.readFileNum++
 	d.readPos = 0
-	d.nextReadFileNum = d.readFileNum
 	d.nextReadPos = 0
 
-	// significant state change, schedule a sync on the next iteration
+	// sync every time we start reading from a new file
 	d.needSync = true
-
-	d.checkTailCorruption(d.depth)
+	return true
 }
 
 // ioLoop provides the backend for exposing a go channel (via ReadChan())
@@ -719,10 +799,19 @@ func (d *diskQueue) ioLoop() {
 	var count int64
 	var r chan []byte
 	var p chan []byte
+	var retries int
+	var retryChan <-chan time.Time // non-nil while we're waiting to retry
 
 	syncTicker := time.NewTicker(d.syncTimeout)
 
 	for {
+		if d.loadErr != nil && retryChan == nil {
+			d.load()
+			if d.loadErr != nil {
+				retryChan = time.After(retryInterval)
+			}
+		}
+
 		// dont sync all the time :)
 		if count == d.syncEvery {
 			d.needSync = true
@@ -736,24 +825,31 @@ func (d *diskQueue) ioLoop() {
 			count = 0
 		}
 
-		if d.readFileNum < d.writeFileNum || (d.readFileNum == d.writeFileNum && d.readPos < d.writePos) {
-			if d.nextReadPos == d.readPos {
+		r = nil
+		p = nil
+		if d.readFileNum < d.writeFileNum || d.readPos < d.writePos {
+			if d.nextReadPos == d.readPos && retryChan == nil {
 				dataRead, err = d.readOne()
-				if err == errReadFileConsumed {
-					continue
-				}
 				if err != nil {
-					d.logf(ERROR, "DISKQUEUE(%s) reading at %d of %s - %s",
-						d.name, d.readPos, d.fileName(d.readFileNum), err)
-					d.handleReadError()
+					if d.nextReadFile(err, retries) {
+						retries = 0
+					} else {
+						retries++
+						retryChan = time.After(retryInterval)
+					}
 					continue
 				}
+				retries = 0
 			}
-			r = d.readChan
-			p = d.peekChan
-		} else {
-			r = nil
-			p = nil
+			if d.nextReadPos > d.readPos {
+				r = d.readChan
+				p = d.peekChan
+			}
+		} else if d.depth != 0 {
+			d.logf(ERROR, "DISKQUEUE(%s) depth is %d at the tail, resetting to 0", d.name, d.depth)
+			d.depth = 0
+			d.needSync = true
+			continue
 		}
 
 		select {
@@ -762,15 +858,19 @@ func (d *diskQueue) ioLoop() {
 		case p <- dataRead:
 		case r <- dataRead:
 			count++
-			// moveForward sets needSync flag if a file is removed
-			d.moveForward()
+			d.readPos = d.nextReadPos
+			d.depth--
 		case d.depthChan <- d.depth:
 		case <-d.emptyChan:
-			d.emptyResponseChan <- d.deleteAllFiles()
+			d.emptyResponseChan <- d.empty()
 			count = 0
+			retries = 0
+			retryChan = nil
 		case dataWrite := <-d.writeChan:
 			count++
 			d.writeResponseChan <- d.writeOne(dataWrite)
+		case <-retryChan:
+			retryChan = nil
 		case <-syncTicker.C:
 			if count == 0 {
 				// avoid sync when there's no activity

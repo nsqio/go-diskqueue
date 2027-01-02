@@ -250,7 +250,6 @@ func TestDiskQueueEmpty(t *testing.T) {
 	numFiles := dq.(*diskQueue).writeFileNum
 	dq.Empty()
 
-	assertFileNotExist(t, dq.(*diskQueue).metaDataFileName())
 	for i := int64(0); i <= numFiles; i++ {
 		assertFileNotExist(t, dq.(*diskQueue).fileName(i))
 	}
@@ -258,7 +257,6 @@ func TestDiskQueueEmpty(t *testing.T) {
 	Equal(t, dq.(*diskQueue).writeFileNum, dq.(*diskQueue).readFileNum)
 	Equal(t, dq.(*diskQueue).writePos, dq.(*diskQueue).readPos)
 	Equal(t, dq.(*diskQueue).readPos, dq.(*diskQueue).nextReadPos)
-	Equal(t, dq.(*diskQueue).readFileNum, dq.(*diskQueue).nextReadFileNum)
 
 	for i := 0; i < 100; i++ {
 		err := dq.Put(msg)
@@ -283,24 +281,25 @@ func TestDiskQueueEmpty(t *testing.T) {
 	Equal(t, dq.(*diskQueue).readPos, dq.(*diskQueue).nextReadPos)
 }
 
-// a failed sync stays pending, and its retry must not recreate metadata after Empty
+// Empty should fail if we can't persist metadata, and work once we can
 func TestDiskQueueEmptyAfterFailedSync(t *testing.T) {
-	dq := New("test_empty_failed_sync", t.TempDir(), 1024, 4, 1<<10, 1, time.Hour, NewTestLogger(t))
-	defer dq.Close()
-	// the first write fails without metadata, so let it succeed before breaking sync
+	tmpDir := t.TempDir()
+	dq := New("test_empty_failed_sync", tmpDir, 1024, 4, 1<<10, 1, time.Hour, NewTestLogger(t))
 	Nil(t, dq.Put([]byte("test")))
 	dq.Depth() // wait for ioLoop to sync
 
-	// a directory in place of the metadata file makes sync fail until Empty removes it
+	// a directory in place of the metadata file makes sync fail
 	metaData := dq.(*diskQueue).metaDataFileName()
 	Nil(t, os.Remove(metaData))
 	Nil(t, os.Mkdir(metaData, 0700))
 	Nil(t, dq.Put([]byte("test")))
-	Nil(t, dq.Empty())
+	NotNil(t, dq.Empty())
+	Nil(t, os.Remove(metaData))
 
-	dq.Depth() // wait for ioLoop to finish its next iteration
-	_, err := os.Stat(metaData)
-	Equal(t, true, os.IsNotExist(err))
+	Nil(t, dq.Empty())
+	Equal(t, int64(0), dq.Depth())
+	Nil(t, dq.Delete())
+	Equal(t, 0, len(listFiles(t, tmpDir)))
 }
 
 func TestDiskQueueCorruption(t *testing.T) {
@@ -520,49 +519,25 @@ func TestDiskQueueKilledTwice(t *testing.T) {
 	}
 }
 
-// a message must not be accepted if the metadata protecting it cannot be written
-func TestDiskQueuePutFailsWithoutMetaData(t *testing.T) {
-	dq := New("test_put_no_metadata", t.TempDir(), 1024, 4, 1<<10, 2500, time.Hour, NewTestLogger(t))
-	defer dq.Close()
-	dq.Depth() // wait for ioLoop to start
+// we should find messages after a kill even if we never persisted metadata
+func TestDiskQueueKilledWithoutMetaData(t *testing.T) {
+	tmpDir := t.TempDir()
+	killed := newSmallDiskQueue(t, tmpDir)
 
 	// a directory in place of the metadata file makes persisting it fail
-	metaData := dq.(*diskQueue).metaDataFileName()
+	metaData := killed.metaDataFileName()
 	Nil(t, os.Mkdir(metaData, 0700))
-	NotNil(t, dq.Put([]byte("lost")))
-	Equal(t, int64(0), dq.Depth())
-	tmpFiles, err := filepath.Glob(metaData + ".*.tmp")
+	putN(t, killed, 1, 8) // files 0 to 2
+	NotNil(t, killed.Close())
+	tmpFiles, err := filepath.Glob(metaData + "*.tmp")
 	Nil(t, err)
 	Equal(t, 0, len(tmpFiles))
-
 	Nil(t, os.Remove(metaData))
-	Nil(t, dq.Put([]byte("kept")))
-	Equal(t, []byte("kept"), <-dq.ReadChan())
-}
 
-// moving to a new file must not rely on metadata which still names the old one
-func TestDiskQueuePutFailsWhenNewFileNotSaved(t *testing.T) {
-	for _, moveBy := range []string{"roll", "empty"} {
-		t.Run(moveBy, func(t *testing.T) {
-			tmpDir := t.TempDir()
-			// one 14 byte record per file
-			dq := New("test_new_file_not_saved", tmpDir, 20, 10, 10, 2500, time.Hour, NewTestLogger(t))
-			defer dq.Close()
-			Nil(t, dq.Put([]byte("0000000000")))
-
-			// a non-empty directory cannot be replaced, or removed by Empty
-			metaData := dq.(*diskQueue).metaDataFileName()
-			Nil(t, os.Remove(metaData))
-			Nil(t, os.MkdirAll(filepath.Join(metaData, "x"), 0700))
-			if moveBy == "empty" {
-				NotNil(t, dq.Empty())
-			}
-			NotNil(t, dq.Put([]byte("refused!!!")))
-
-			Nil(t, os.RemoveAll(metaData))
-			Nil(t, dq.Put([]byte("1111111111")))
-		})
-	}
+	dq := newSmallDiskQueue(t, tmpDir)
+	defer dq.Close()
+	Equal(t, int64(8), dq.Depth())
+	readN(t, dq, 1, 8)
 }
 
 // metadata which cannot be read is replaced before the first write
@@ -1077,12 +1052,11 @@ func TestDiskQueueRestartAfterRollWithoutWrite(t *testing.T) {
 	}
 }
 
-// a sync left pending by the reader must not recreate metadata after Empty
-func TestDiskQueueEmptyAfterRoll(t *testing.T) {
+// a sync left pending by the reader must not recreate metadata after Delete
+func TestDiskQueueDeleteAfterRoll(t *testing.T) {
 	tmpDir := t.TempDir()
 	// 14 bytes per record, 3 records per file
 	dq := New("test_empty_after_roll", tmpDir, 50, 10, 10, 2500, time.Hour, NewTestLogger(t))
-	defer dq.Close()
 	msg := []byte("0123456789")
 
 	for i := 0; i < 3; i++ {
@@ -1091,8 +1065,8 @@ func TestDiskQueueEmptyAfterRoll(t *testing.T) {
 	}
 	Nil(t, dq.Put(msg)) // rolls
 	Nil(t, dq.Empty())
-	dq.Depth() // wait for ioLoop to finish its next iteration
-	assertFileNotExist(t, dq.(*diskQueue).metaDataFileName())
+	Nil(t, dq.Delete())
+	Equal(t, 0, len(listFiles(t, tmpDir)))
 }
 
 // consumed files must be removed, and never renamed to .bad
@@ -1101,4 +1075,218 @@ func assertOnlyCurrentFile(t *testing.T, dir string, dq Interface) {
 	Nil(t, err)
 	d := dq.(*diskQueue)
 	Equal(t, []string{d.fileName(d.writeFileNum)}, files)
+}
+
+// Close should fail if it can't fsync the data file
+func TestDiskQueueCloseSyncsData(t *testing.T) {
+	dq := New("test_close_syncs", t.TempDir(), 1024, 4, 1<<10, 2500, time.Hour, NewTestLogger(t))
+	Nil(t, dq.Put([]byte("test")))
+	dq.Depth() // wait for ioLoop
+	dq.(*diskQueue).writeFile.Close()
+	NotNil(t, dq.Close())
+}
+
+func listFiles(t *testing.T, dir string) []string {
+	files, err := filepath.Glob(filepath.Join(dir, "*"))
+	Nil(t, err)
+	return files
+}
+
+// 14 bytes per record, 3 records per file
+func newSmallDiskQueue(t *testing.T, dir string) *diskQueue {
+	return New("test", dir, 50, 10, 10, 2500, time.Hour, NewTestLogger(t)).(*diskQueue)
+}
+
+// putN and readN use messages numbered from first to last
+func putN(t *testing.T, dq Interface, first int, last int) {
+	for i := first; i <= last; i++ {
+		Nil(t, dq.Put([]byte(fmt.Sprintf("%010d", i))))
+	}
+}
+
+func readN(t *testing.T, dq Interface, first int, last int) {
+	for i := first; i <= last; i++ {
+		select {
+		case msg := <-dq.ReadChan():
+			Equal(t, fmt.Sprintf("%010d", i), string(msg))
+		case <-time.After(5 * time.Second):
+			t.Fatalf("message %d is lost", i)
+		}
+	}
+}
+
+func setRetries(t *testing.T, interval time.Duration, max int) {
+	oldInterval, oldMax := retryInterval, maxOpenRetries
+	retryInterval, maxOpenRetries = interval, max
+	t.Cleanup(func() { retryInterval, maxOpenRetries = oldInterval, oldMax })
+}
+
+// breakFile makes opening fn fail, even for root, but not because it's missing
+func breakFile(t *testing.T, fn string) (repair func()) {
+	Nil(t, os.Rename(fn, fn+".moved"))
+	err := os.Symlink(fn, fn)
+	if err != nil {
+		t.Skip(err)
+	}
+	return func() {
+		Nil(t, os.Rename(fn+".moved", fn))
+	}
+}
+
+func TestDiskQueueRestartWithSmallerFiles(t *testing.T) {
+	tmpDir := t.TempDir()
+	dq := New("test", tmpDir, 1000, 10, 10, 2500, time.Hour, NewTestLogger(t))
+	putN(t, dq, 1, 20)
+	Nil(t, dq.Close())
+
+	dq = newSmallDiskQueue(t, tmpDir)
+	defer dq.Close()
+	readN(t, dq, 1, 20)
+	Equal(t, int64(0), dq.Depth())
+}
+
+// we shouldn't lose messages, or the right depth, no matter how often we're killed
+func TestDiskQueueKilled(t *testing.T) {
+	for _, emptied := range []bool{false, true} {
+		t.Run(fmt.Sprintf("emptied=%t", emptied), func(t *testing.T) {
+			tmpDir := t.TempDir()
+			dq := newSmallDiskQueue(t, tmpDir)
+			defer dq.Close()
+			if emptied {
+				putN(t, dq, 101, 108)
+				Nil(t, dq.Empty())
+			}
+			for i := 0; i < 4; i++ {
+				putN(t, dq, i*5+1, i*5+5)
+				// not closing the old one first is the "kill"
+				dq = newSmallDiskQueue(t, tmpDir)
+				defer dq.Close()
+				Equal(t, int64(i*5+5), dq.Depth())
+			}
+			readN(t, dq, 1, 20)
+			Equal(t, int64(0), dq.Depth())
+			assertFileNotExist(t, dq.fileName(dq.writeFileNum-1))
+		})
+	}
+}
+
+func TestDiskQueueFailedWrite(t *testing.T) {
+	dq := newSmallDiskQueue(t, t.TempDir())
+	defer dq.Close()
+	putN(t, dq, 1, 2)
+	dq.Depth() // wait for ioLoop
+
+	// write part of a message, then fail
+	dq.writeFile.Write([]byte{0, 0, 0, 10, 'x'})
+	dq.writeFile.Close()
+	NotNil(t, dq.Put([]byte("not stored")))
+
+	readN(t, dq, 1, 2)
+	putN(t, dq, 3, 4)
+	readN(t, dq, 3, 4)
+	Equal(t, int64(0), dq.Depth())
+}
+
+func TestDiskQueueOpenFails(t *testing.T) {
+	setRetries(t, time.Millisecond, 1<<30)
+	dq := newSmallDiskQueue(t, t.TempDir())
+	defer dq.Close()
+	putN(t, dq, 1, 9)
+	repair := breakFile(t, dq.fileName(1))
+	readN(t, dq, 1, 3)
+	time.Sleep(10 * time.Millisecond)
+	Equal(t, int64(6), dq.Depth())
+	repair()
+	readN(t, dq, 4, 9)
+}
+
+func TestDiskQueueOpenAlwaysFails(t *testing.T) {
+	setRetries(t, time.Millisecond, 3)
+	dq := newSmallDiskQueue(t, t.TempDir())
+	defer dq.Close()
+	putN(t, dq, 1, 9)
+	breakFile(t, dq.fileName(1))
+	readN(t, dq, 1, 3)
+	readN(t, dq, 7, 9)
+	_, err := os.Lstat(dq.fileName(1) + ".bad")
+	Nil(t, err)
+	Equal(t, int64(0), dq.Depth())
+}
+
+// don't accept anything until we know what's in the queue
+func TestDiskQueueDirectoryUnreadable(t *testing.T) {
+	setRetries(t, time.Millisecond, 3)
+	tmpDir := filepath.Join(t.TempDir(), "data")
+	err := os.Symlink(t.TempDir(), tmpDir) // so that we can replace it atomically
+	if err != nil {
+		t.Skip(err)
+	}
+	dq := newSmallDiskQueue(t, tmpDir)
+	putN(t, dq, 1, 8)
+	Nil(t, dq.Close())
+
+	repair := breakFile(t, tmpDir)
+	dq = newSmallDiskQueue(t, tmpDir)
+	defer dq.Close()
+	NotNil(t, dq.Put([]byte("not stored")))
+	NotNil(t, dq.Empty())
+	repair()
+	readN(t, dq, 1, 8)
+	putN(t, dq, 9, 9)
+	readN(t, dq, 9, 9)
+}
+
+// we should be able to rebuild metadata from the data files
+func TestDiskQueueRebuildMetaData(t *testing.T) {
+	for _, content := range []string{"missing", "", "1\n2,", "garbage"} {
+		t.Run(content, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			dq := newSmallDiskQueue(t, tmpDir)
+			putN(t, dq, 1, 16) // files 0 to 5
+			readN(t, dq, 1, 7)
+			Nil(t, dq.Close())
+
+			Nil(t, os.Remove(dq.fileName(3))) // messages 10 to 12
+			Nil(t, os.WriteFile(dq.fileName(9)+".bad", nil, 0600))
+			// other queues
+			for _, name := range []string{"test.diskqueue", "tes", "test2", "test:ch", "test.diskqueue.000000.dat"} {
+				other := &diskQueue{name: name, dataPath: tmpDir}
+				Nil(t, os.WriteFile(other.fileName(0), []byte("other"), 0600))
+				Nil(t, os.WriteFile(other.fileName(20), []byte("other"), 0600))
+			}
+			if content == "missing" {
+				Nil(t, os.Remove(dq.metaDataFileName()))
+			} else {
+				Nil(t, os.WriteFile(dq.metaDataFileName(), []byte(content), 0600))
+			}
+
+			dq = newSmallDiskQueue(t, tmpDir)
+			defer dq.Close()
+			Equal(t, int64(10), dq.writeFileNum)
+			Equal(t, int64(7), dq.Depth())
+			readN(t, dq, 7, 9)
+			readN(t, dq, 13, 16)
+			putN(t, dq, 17, 17)
+			readN(t, dq, 17, 17)
+		})
+	}
+}
+
+// never write over files the metadata doesn't know about, even after a gap
+func TestDiskQueueKeepsFilesAfterGap(t *testing.T) {
+	tmpDir := t.TempDir()
+	dq := newSmallDiskQueue(t, tmpDir)
+	putN(t, dq, 1, 12) // files 0 to 3
+	Nil(t, dq.Close())
+	Nil(t, os.Remove(dq.fileName(2)))
+	Nil(t, os.WriteFile(dq.metaDataFileName(), []byte("6\n0,0\n1,42\n"), 0600))
+
+	dq = newSmallDiskQueue(t, tmpDir)
+	defer dq.Close()
+	putN(t, dq, 21, 26) // files 2 and 4
+	readN(t, dq, 1, 6)
+	readN(t, dq, 21, 23)
+	readN(t, dq, 10, 12)
+	readN(t, dq, 24, 26)
+	Equal(t, int64(0), dq.Depth())
 }
