@@ -567,7 +567,7 @@ func TestDiskQueuePutFailsWhenNewFileNotSaved(t *testing.T) {
 
 // metadata which cannot be read is replaced before the first write
 func TestDiskQueueKilledWithUnreadableMetaData(t *testing.T) {
-	for _, content := range []string{"", "garbage"} {
+	for _, content := range []string{"", "garbage", "0\n1,0\n"} {
 		t.Run(fmt.Sprintf("content=%q", content), func(t *testing.T) {
 			tmpDir := t.TempDir()
 			name := "test_unreadable_metadata"

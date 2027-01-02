@@ -516,16 +516,19 @@ func (d *diskQueue) retrieveMetaData() error {
 	}
 	defer f.Close()
 
-	var depth int64
+	// a truncated file must not leave a partial position behind
+	var depth, readFileNum, readPos, writeFileNum, writePos int64
 	_, err = fmt.Fscanf(f, "%d\n%d,%d\n%d,%d\n",
 		&depth,
-		&d.readFileNum, &d.readPos,
-		&d.writeFileNum, &d.writePos)
+		&readFileNum, &readPos,
+		&writeFileNum, &writePos)
 	if err != nil {
 		return err
 	}
 	d.hasMetaData = true
 	d.depth = depth
+	d.readFileNum, d.readPos = readFileNum, readPos
+	d.writeFileNum, d.writePos = writeFileNum, writePos
 	d.nextReadFileNum = d.readFileNum
 	d.nextReadPos = d.readPos
 
