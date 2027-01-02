@@ -531,10 +531,63 @@ func TestDiskQueuePutFailsWithoutMetaData(t *testing.T) {
 	Nil(t, os.Mkdir(metaData, 0700))
 	NotNil(t, dq.Put([]byte("lost")))
 	Equal(t, int64(0), dq.Depth())
+	tmpFiles, err := filepath.Glob(metaData + ".*.tmp")
+	Nil(t, err)
+	Equal(t, 0, len(tmpFiles))
 
 	Nil(t, os.Remove(metaData))
 	Nil(t, dq.Put([]byte("kept")))
 	Equal(t, []byte("kept"), <-dq.ReadChan())
+}
+
+// moving to a new file must not rely on metadata which still names the old one
+func TestDiskQueuePutFailsWhenNewFileNotSaved(t *testing.T) {
+	for _, moveBy := range []string{"roll", "empty"} {
+		t.Run(moveBy, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			// one 14 byte record per file
+			dq := New("test_new_file_not_saved", tmpDir, 20, 10, 10, 2500, time.Hour, NewTestLogger(t))
+			defer dq.Close()
+			Nil(t, dq.Put([]byte("0000000000")))
+
+			// a non-empty directory cannot be replaced, or removed by Empty
+			metaData := dq.(*diskQueue).metaDataFileName()
+			Nil(t, os.Remove(metaData))
+			Nil(t, os.MkdirAll(filepath.Join(metaData, "x"), 0700))
+			if moveBy == "empty" {
+				NotNil(t, dq.Empty())
+			}
+			NotNil(t, dq.Put([]byte("refused!!!")))
+
+			Nil(t, os.RemoveAll(metaData))
+			Nil(t, dq.Put([]byte("1111111111")))
+		})
+	}
+}
+
+// metadata which cannot be read is replaced before the first write
+func TestDiskQueueKilledWithUnreadableMetaData(t *testing.T) {
+	for _, content := range []string{"", "garbage"} {
+		t.Run(fmt.Sprintf("content=%q", content), func(t *testing.T) {
+			tmpDir := t.TempDir()
+			name := "test_unreadable_metadata"
+			d := &diskQueue{name: name, dataPath: tmpDir}
+			Nil(t, os.WriteFile(d.metaDataFileName(), []byte(content), 0600))
+
+			killed := New(name, tmpDir, 1<<20, 0, 1<<10, 2500, time.Hour, NewTestLogger(t))
+			defer killed.Close()
+			Nil(t, killed.Put([]byte("kept")))
+
+			dq := New(name, tmpDir, 1<<20, 0, 1<<10, 2500, time.Hour, NewTestLogger(t))
+			defer dq.Close()
+			select {
+			case msg := <-dq.ReadChan():
+				Equal(t, "kept", string(msg))
+			case <-time.After(5 * time.Second):
+				t.Fatal("message is lost")
+			}
+		})
+	}
 }
 
 func TestDiskQueueTorture(t *testing.T) {

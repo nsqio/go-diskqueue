@@ -81,7 +81,7 @@ type diskQueue struct {
 	syncTimeout         time.Duration // duration of time per fsync
 	exitFlag            int32
 	needSync            bool
-	hasMetaData         bool // whether the metadata file exists
+	hasMetaData         bool // whether the saved metadata covers the current write file
 
 	// keeps track of the position where we have read
 	// (but not yet sent over readChan)
@@ -254,7 +254,6 @@ func (d *diskQueue) deleteAllFiles() error {
 	}
 	// a pending sync would recreate the metadata file
 	d.needSync = false
-	d.hasMetaData = false
 
 	return err
 }
@@ -281,8 +280,7 @@ func (d *diskQueue) skipToNextRWFile() error {
 		}
 	}
 
-	d.writeFileNum++
-	d.writePos = 0
+	d.advanceWriteFile()
 	d.readFileNum = d.writeFileNum
 	d.readPos = 0
 	d.nextReadFileNum = d.writeFileNum
@@ -290,6 +288,14 @@ func (d *diskQueue) skipToNextRWFile() error {
 	d.depth = 0
 
 	return err
+}
+
+// advanceWriteFile moves writes to the next file, which the saved metadata does
+// not name yet: writeOne must persist it again before writing there
+func (d *diskQueue) advanceWriteFile() {
+	d.writeFileNum++
+	d.writePos = 0
+	d.hasMetaData = false
 }
 
 // readOne performs a low level filesystem read for a single []byte
@@ -410,8 +416,7 @@ func (d *diskQueue) writeOne(data []byte) error {
 			d.maxBytesPerFileRead = d.writePos
 		}
 
-		d.writeFileNum++
-		d.writePos = 0
+		d.advanceWriteFile()
 
 		// sync every time we start writing to a new file
 		err = d.sync()
@@ -510,7 +515,6 @@ func (d *diskQueue) retrieveMetaData() error {
 		return err
 	}
 	defer f.Close()
-	d.hasMetaData = true
 
 	var depth int64
 	_, err = fmt.Fscanf(f, "%d\n%d,%d\n%d,%d\n",
@@ -520,6 +524,7 @@ func (d *diskQueue) retrieveMetaData() error {
 	if err != nil {
 		return err
 	}
+	d.hasMetaData = true
 	d.depth = depth
 	d.nextReadFileNum = d.readFileNum
 	d.nextReadPos = d.readPos
@@ -539,10 +544,7 @@ func (d *diskQueue) retrieveMetaData() error {
 		d.logf(WARN,
 			"DISKQUEUE(%s) %s metadata writePos %d < file size of %d, skipping to new file",
 			d.name, fileName, d.writePos, fileSize)
-		d.writeFileNum += 1
-		d.writePos = 0
-		// the metadata on disk still names the old file, persist before writing
-		d.hasMetaData = false
+		d.advanceWriteFile()
 		if d.writeFile != nil {
 			d.writeFile.Close()
 			d.writeFile = nil
@@ -570,16 +572,18 @@ func (d *diskQueue) persistMetaData() error {
 		d.depth,
 		d.readFileNum, d.readPos,
 		d.writeFileNum, d.writePos)
-	if err != nil {
-		f.Close()
-		return err
+	if err == nil {
+		err = f.Sync()
 	}
-	f.Sync()
-	f.Close()
-
-	// atomically rename
-	err = os.Rename(tmpFileName, fileName)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		// atomically rename
+		err = os.Rename(tmpFileName, fileName)
+	}
 	if err != nil {
+		os.Remove(tmpFileName)
 		return err
 	}
 	d.hasMetaData = true
@@ -670,8 +674,7 @@ func (d *diskQueue) handleReadError() {
 			d.writeFile.Close()
 			d.writeFile = nil
 		}
-		d.writeFileNum++
-		d.writePos = 0
+		d.advanceWriteFile()
 	}
 
 	badFn := d.fileName(d.readFileNum)
