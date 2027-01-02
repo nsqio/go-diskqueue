@@ -449,7 +449,8 @@ func (d *diskQueue) writeOne(data []byte) error {
 	if !d.hasMetaData {
 		err = d.persistMetaData()
 		if err != nil {
-			d.logf(ERROR, "DISKQUEUE(%s) failed to persist metadata - %s", d.name, err)
+			// do not accept a message that a kill would lose
+			return fmt.Errorf("failed to persist metadata - %w", err)
 		}
 	}
 
@@ -540,6 +541,8 @@ func (d *diskQueue) retrieveMetaData() error {
 			d.name, fileName, d.writePos, fileSize)
 		d.writeFileNum += 1
 		d.writePos = 0
+		// the metadata on disk still names the old file, persist before writing
+		d.hasMetaData = false
 		if d.writeFile != nil {
 			d.writeFile.Close()
 			d.writeFile = nil

@@ -287,10 +287,13 @@ func TestDiskQueueEmpty(t *testing.T) {
 func TestDiskQueueEmptyAfterFailedSync(t *testing.T) {
 	dq := New("test_empty_failed_sync", t.TempDir(), 1024, 4, 1<<10, 1, time.Hour, NewTestLogger(t))
 	defer dq.Close()
-	dq.Depth() // wait for ioLoop to start
+	// the first write fails without metadata, so let it succeed before breaking sync
+	Nil(t, dq.Put([]byte("test")))
+	dq.Depth() // wait for ioLoop to sync
 
 	// a directory in place of the metadata file makes sync fail until Empty removes it
 	metaData := dq.(*diskQueue).metaDataFileName()
+	Nil(t, os.Remove(metaData))
 	Nil(t, os.Mkdir(metaData, 0700))
 	Nil(t, dq.Put([]byte("test")))
 	Nil(t, dq.Empty())
@@ -490,6 +493,48 @@ func TestDiskQueueKilledBeforeFirstSync(t *testing.T) {
 			}
 		})
 	}
+}
+
+// a queue that is killed again after a restart must not overwrite messages
+func TestDiskQueueKilledTwice(t *testing.T) {
+	l := NewTestLogger(t)
+	tmpDir := t.TempDir()
+	name := "test_disk_queue_killed_twice"
+
+	// neither queue syncs on its own, or is closed before the next one opens
+	for i := 0; i < 2; i++ {
+		killed := New(name, tmpDir, 1<<20, 0, 1<<10, 2500, time.Hour, l)
+		defer killed.Close()
+		Nil(t, killed.Put([]byte(strconv.Itoa(i))))
+	}
+
+	dq := New(name, tmpDir, 1<<20, 0, 1<<10, 2500, time.Hour, l)
+	defer dq.Close()
+	for i := 0; i < 2; i++ {
+		select {
+		case msg := <-dq.ReadChan():
+			Equal(t, strconv.Itoa(i), string(msg))
+		case <-time.After(5 * time.Second):
+			t.Fatalf("message %d is lost", i)
+		}
+	}
+}
+
+// a message must not be accepted if the metadata protecting it cannot be written
+func TestDiskQueuePutFailsWithoutMetaData(t *testing.T) {
+	dq := New("test_put_no_metadata", t.TempDir(), 1024, 4, 1<<10, 2500, time.Hour, NewTestLogger(t))
+	defer dq.Close()
+	dq.Depth() // wait for ioLoop to start
+
+	// a directory in place of the metadata file makes persisting it fail
+	metaData := dq.(*diskQueue).metaDataFileName()
+	Nil(t, os.Mkdir(metaData, 0700))
+	NotNil(t, dq.Put([]byte("lost")))
+	Equal(t, int64(0), dq.Depth())
+
+	Nil(t, os.Remove(metaData))
+	Nil(t, dq.Put([]byte("kept")))
+	Equal(t, []byte("kept"), <-dq.ReadChan())
 }
 
 func TestDiskQueueTorture(t *testing.T) {
