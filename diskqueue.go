@@ -251,6 +251,8 @@ func (d *diskQueue) deleteAllFiles() error {
 		d.logf(ERROR, "DISKQUEUE(%s) failed to remove metadata file - %s", d.name, innerErr)
 		return innerErr
 	}
+	// a pending sync would recreate the metadata file
+	d.needSync = false
 
 	return err
 }
