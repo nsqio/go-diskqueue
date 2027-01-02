@@ -186,11 +186,7 @@ func (d *diskQueue) Put(data []byte) error {
 
 // Close cleans up the queue and persists metadata
 func (d *diskQueue) Close() error {
-	err := d.exit(false)
-	if err != nil {
-		return err
-	}
-	return d.sync()
+	return d.exit(false)
 }
 
 func (d *diskQueue) Delete() error {
@@ -220,12 +216,18 @@ func (d *diskQueue) exit(deleted bool) error {
 		d.readFile = nil
 	}
 
+	var err error
+	if !deleted {
+		// Sync data and metadata before closing the write file.
+		err = d.sync()
+	}
+
 	if d.writeFile != nil {
 		d.writeFile.Close()
 		d.writeFile = nil
 	}
 
-	return nil
+	return err
 }
 
 // Empty destructively clears out any pending data in the queue
