@@ -1152,6 +1152,23 @@ func TestDiskQueueKilled(t *testing.T) {
 	}
 }
 
+func TestDiskQueueFailedWrite(t *testing.T) {
+	dq := newSmallDiskQueue(t, t.TempDir())
+	defer dq.Close()
+	putN(t, dq, 1, 2)
+	dq.Depth() // wait for ioLoop
+
+	// write part of a message, then fail
+	dq.writeFile.Write([]byte{0, 0, 0, 10, 'x'})
+	dq.writeFile.Close()
+	NotNil(t, dq.Put([]byte("not stored")))
+
+	readN(t, dq, 1, 2)
+	putN(t, dq, 3, 4)
+	readN(t, dq, 3, 4)
+	Equal(t, int64(0), dq.Depth())
+}
+
 // never write over files the metadata doesn't know about, even after a gap
 func TestDiskQueueKeepsFilesAfterGap(t *testing.T) {
 	tmpDir := t.TempDir()

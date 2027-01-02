@@ -61,6 +61,7 @@ type Interface interface {
 //     often older than that
 //   - only the reader decides where a file ends, by reading until EOF
 //   - we persist metadata before removing the files it used to refer to
+//   - after a failed write or fsync we never write to that file again
 type diskQueue struct {
 	// 64bit atomic vars need to be first for proper alignment on 32bit platforms
 
@@ -246,10 +247,7 @@ func (d *diskQueue) Empty() error {
 // empty skips past everything we've written, sync then removes the files
 func (d *diskQueue) empty() error {
 	d.closeReadFile()
-	d.closeWriteFile()
-	if d.writePos > 0 {
-		d.advanceWriteFile()
-	}
+	d.endWriteFile()
 	if d.removeFileNum == d.writeFileNum {
 		return nil
 	}
@@ -299,9 +297,13 @@ func (d *diskQueue) closeWriteFile() {
 	}
 }
 
-func (d *diskQueue) advanceWriteFile() {
-	d.writeFileNum++
-	d.writePos = 0
+// endWriteFile closes writeFile so that the next write goes to a new file
+func (d *diskQueue) endWriteFile() {
+	d.closeWriteFile()
+	if d.writePos > 0 {
+		d.writeFileNum++
+		d.writePos = 0
+	}
 }
 
 // readOne performs a low level filesystem read for a single []byte,
@@ -375,18 +377,9 @@ func (d *diskQueue) writeOne(data []byte) error {
 
 	// will not wrap-around if maxBytesPerFile + maxMsgSize < Int64Max
 	if d.writePos > 0 && d.writePos+totalBytes > d.maxBytesPerFile {
-		d.advanceWriteFile()
-
 		// sync every time we start writing to a new file
-		err = d.sync()
-		if err != nil {
-			d.logf(ERROR, "DISKQUEUE(%s) failed to sync - %s", d.name, err)
-		}
-
-		if d.writeFile != nil {
-			d.writeFile.Close()
-			d.writeFile = nil
-		}
+		d.trySync()
+		d.endWriteFile()
 	}
 
 	if d.writeFile == nil {
@@ -398,21 +391,23 @@ func (d *diskQueue) writeOne(data []byte) error {
 		}
 
 		curFileName := d.fileName(d.writeFileNum)
-		d.writeFile, err = os.OpenFile(curFileName, os.O_RDWR|os.O_CREATE, 0600)
+		f, err := os.OpenFile(curFileName, os.O_RDWR|os.O_CREATE, 0600)
 		if err != nil {
+			d.endWriteFile()
 			return err
 		}
 
 		d.logf(INFO, "DISKQUEUE(%s): writeOne() opened %s", d.name, curFileName)
 
 		if d.writePos > 0 {
-			_, err = d.writeFile.Seek(d.writePos, 0)
+			_, err = f.Seek(d.writePos, 0)
 			if err != nil {
-				d.writeFile.Close()
-				d.writeFile = nil
+				f.Close()
+				d.endWriteFile()
 				return err
 			}
 		}
+		d.writeFile = f
 	}
 
 	d.writeBuf.Reset()
@@ -429,8 +424,10 @@ func (d *diskQueue) writeOne(data []byte) error {
 	// only write to the file once
 	_, err = d.writeFile.Write(d.writeBuf.Bytes())
 	if err != nil {
-		d.writeFile.Close()
-		d.writeFile = nil
+		// don't leave part of a message behind
+		d.writeFile.Truncate(d.writePos)
+		d.trySync()
+		d.endWriteFile()
 		return err
 	}
 
@@ -440,14 +437,24 @@ func (d *diskQueue) writeOne(data []byte) error {
 	return err
 }
 
+// trySync logs a failed sync and leaves it pending for ioLoop to retry
+func (d *diskQueue) trySync() {
+	d.needSync = true
+	err := d.sync()
+	if err != nil {
+		d.logf(ERROR, "DISKQUEUE(%s) failed to sync - %s", d.name, err)
+	}
+}
+
 // sync fsyncs the current writeFile, persists metadata, and removes
 // consumed files
 func (d *diskQueue) sync() error {
 	if d.writeFile != nil {
 		err := d.writeFile.Sync()
 		if err != nil {
-			d.writeFile.Close()
-			d.writeFile = nil
+			// retrying can succeed without having written the data, so don't
+			// use this file again
+			d.endWriteFile()
 			return err
 		}
 	}
@@ -642,8 +649,7 @@ func (d *diskQueue) nextReadFile(err error) {
 		if d.readFileNum == d.writeFileNum {
 			// if you can't properly read from the current write file it's safe to
 			// assume that something is fucked and we should skip the current file too
-			d.closeWriteFile()
-			d.advanceWriteFile()
+			d.endWriteFile()
 		}
 
 		badFn := d.fileName(d.readFileNum)
