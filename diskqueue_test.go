@@ -250,7 +250,6 @@ func TestDiskQueueEmpty(t *testing.T) {
 	numFiles := dq.(*diskQueue).writeFileNum
 	dq.Empty()
 
-	assertFileNotExist(t, dq.(*diskQueue).metaDataFileName())
 	for i := int64(0); i <= numFiles; i++ {
 		assertFileNotExist(t, dq.(*diskQueue).fileName(i))
 	}
@@ -282,24 +281,25 @@ func TestDiskQueueEmpty(t *testing.T) {
 	Equal(t, dq.(*diskQueue).readPos, dq.(*diskQueue).nextReadPos)
 }
 
-// a failed sync stays pending, and its retry must not recreate metadata after Empty
+// Empty should fail if we can't persist metadata, and work once we can
 func TestDiskQueueEmptyAfterFailedSync(t *testing.T) {
-	dq := New("test_empty_failed_sync", t.TempDir(), 1024, 4, 1<<10, 1, time.Hour, NewTestLogger(t))
-	defer dq.Close()
-	// the first write fails without metadata, so let it succeed before breaking sync
+	tmpDir := t.TempDir()
+	dq := New("test_empty_failed_sync", tmpDir, 1024, 4, 1<<10, 1, time.Hour, NewTestLogger(t))
 	Nil(t, dq.Put([]byte("test")))
 	dq.Depth() // wait for ioLoop to sync
 
-	// a directory in place of the metadata file makes sync fail until Empty removes it
+	// a directory in place of the metadata file makes sync fail
 	metaData := dq.(*diskQueue).metaDataFileName()
 	Nil(t, os.Remove(metaData))
 	Nil(t, os.Mkdir(metaData, 0700))
 	Nil(t, dq.Put([]byte("test")))
-	Nil(t, dq.Empty())
+	NotNil(t, dq.Empty())
+	Nil(t, os.Remove(metaData))
 
-	dq.Depth() // wait for ioLoop to finish its next iteration
-	_, err := os.Stat(metaData)
-	Equal(t, true, os.IsNotExist(err))
+	Nil(t, dq.Empty())
+	Equal(t, int64(0), dq.Depth())
+	Nil(t, dq.Delete())
+	Equal(t, 0, len(listFiles(t, tmpDir)))
 }
 
 func TestDiskQueueCorruption(t *testing.T) {
@@ -1076,12 +1076,11 @@ func TestDiskQueueRestartAfterRollWithoutWrite(t *testing.T) {
 	}
 }
 
-// a sync left pending by the reader must not recreate metadata after Empty
-func TestDiskQueueEmptyAfterRoll(t *testing.T) {
+// a sync left pending by the reader must not recreate metadata after Delete
+func TestDiskQueueDeleteAfterRoll(t *testing.T) {
 	tmpDir := t.TempDir()
 	// 14 bytes per record, 3 records per file
 	dq := New("test_empty_after_roll", tmpDir, 50, 10, 10, 2500, time.Hour, NewTestLogger(t))
-	defer dq.Close()
 	msg := []byte("0123456789")
 
 	for i := 0; i < 3; i++ {
@@ -1090,8 +1089,8 @@ func TestDiskQueueEmptyAfterRoll(t *testing.T) {
 	}
 	Nil(t, dq.Put(msg)) // rolls
 	Nil(t, dq.Empty())
-	dq.Depth() // wait for ioLoop to finish its next iteration
-	assertFileNotExist(t, dq.(*diskQueue).metaDataFileName())
+	Nil(t, dq.Delete())
+	Equal(t, 0, len(listFiles(t, tmpDir)))
 }
 
 // consumed files must be removed, and never renamed to .bad
@@ -1109,6 +1108,12 @@ func TestDiskQueueCloseSyncsData(t *testing.T) {
 	dq.Depth() // wait for ioLoop
 	dq.(*diskQueue).writeFile.Close()
 	NotNil(t, dq.Close())
+}
+
+func listFiles(t *testing.T, dir string) []string {
+	files, err := filepath.Glob(filepath.Join(dir, "*"))
+	Nil(t, err)
+	return files
 }
 
 // 14 bytes per record, 3 records per file

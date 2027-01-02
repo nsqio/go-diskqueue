@@ -59,6 +59,7 @@ type Interface interface {
 // a few rules keep us from losing messages:
 //
 //   - only the reader decides where a file ends, by reading until EOF
+//   - we persist metadata before removing the files it used to refer to
 type diskQueue struct {
 	// 64bit atomic vars need to be first for proper alignment on 32bit platforms
 
@@ -86,6 +87,9 @@ type diskQueue struct {
 	// keeps track of the position where we have read
 	// (but not yet sent over readChan)
 	nextReadPos int64
+
+	// the oldest data file we haven't removed yet
+	removeFileNum int64
 
 	readFile  *os.File
 	writeFile *os.File
@@ -188,6 +192,7 @@ func (d *diskQueue) Close() error {
 	return d.exit(false)
 }
 
+// Delete closes the queue and removes its files
 func (d *diskQueue) Delete() error {
 	return d.exit(true)
 }
@@ -216,6 +221,9 @@ func (d *diskQueue) exit(deleted bool) error {
 	}
 	d.closeReadFile()
 	d.closeWriteFile()
+	if deleted {
+		err = d.deleteAllFiles()
+	}
 	return err
 }
 
@@ -235,42 +243,46 @@ func (d *diskQueue) Empty() error {
 	return <-d.emptyResponseChan
 }
 
-func (d *diskQueue) deleteAllFiles() error {
-	err := d.skipToNextRWFile()
-
-	innerErr := os.Remove(d.metaDataFileName())
-	if innerErr != nil && !os.IsNotExist(innerErr) {
-		d.logf(ERROR, "DISKQUEUE(%s) failed to remove metadata file - %s", d.name, innerErr)
-		return innerErr
-	}
-	// a pending sync would recreate the metadata file
-	d.needSync = false
-
-	return err
-}
-
-func (d *diskQueue) skipToNextRWFile() error {
-	var err error
-
+// empty skips past everything we've written, sync then removes the files
+func (d *diskQueue) empty() error {
 	d.closeReadFile()
 	d.closeWriteFile()
-
-	for i := d.readFileNum; i <= d.writeFileNum; i++ {
-		fn := d.fileName(i)
-		innerErr := os.Remove(fn)
-		if innerErr != nil && !os.IsNotExist(innerErr) {
-			d.logf(ERROR, "DISKQUEUE(%s) failed to remove data file - %s", d.name, innerErr)
-			err = innerErr
-		}
+	if d.writePos > 0 {
+		d.advanceWriteFile()
+	}
+	if d.removeFileNum == d.writeFileNum {
+		return nil
 	}
 
-	d.advanceWriteFile()
 	d.readFileNum = d.writeFileNum
 	d.readPos = 0
 	d.nextReadPos = 0
 	d.depth = 0
 
+	d.needSync = true
+	err := d.sync()
+	if err == nil && d.removeFileNum < d.readFileNum {
+		err = errors.New("failed to remove data files")
+	}
 	return err
+}
+
+func (d *diskQueue) deleteAllFiles() error {
+	// metadata goes last, so that we know where we were if this fails
+	for ; d.removeFileNum <= d.writeFileNum; d.removeFileNum++ {
+		err := os.Remove(d.fileName(d.removeFileNum))
+		if err != nil && !os.IsNotExist(err) {
+			d.logf(ERROR, "DISKQUEUE(%s) failed to remove data file - %s", d.name, err)
+			return err
+		}
+	}
+
+	err := os.Remove(d.metaDataFileName())
+	if err != nil && !os.IsNotExist(err) {
+		d.logf(ERROR, "DISKQUEUE(%s) failed to remove metadata file - %s", d.name, err)
+		return err
+	}
+	return nil
 }
 
 func (d *diskQueue) closeReadFile() {
@@ -434,7 +446,8 @@ func (d *diskQueue) writeOne(data []byte) error {
 	return err
 }
 
-// sync fsyncs the current writeFile and persists metadata
+// sync fsyncs the current writeFile, persists metadata, and removes
+// consumed files
 func (d *diskQueue) sync() error {
 	if d.writeFile != nil {
 		err := d.writeFile.Sync()
@@ -446,8 +459,25 @@ func (d *diskQueue) sync() error {
 	}
 
 	err := d.persistMetaData()
+	if err != nil && d.removeFileNum < d.readFileNum {
+		// the disk might be full, and we can't remove consumed files before
+		// persisting metadata, but we can free up their space
+		for i := d.removeFileNum; i < d.readFileNum; i++ {
+			os.Truncate(d.fileName(i), 0)
+		}
+		err = d.persistMetaData()
+	}
 	if err != nil {
 		return err
+	}
+
+	for ; d.removeFileNum < d.readFileNum; d.removeFileNum++ {
+		err = os.Remove(d.fileName(d.removeFileNum))
+		if err != nil && !os.IsNotExist(err) {
+			// we'll try again on the next sync
+			d.logf(ERROR, "DISKQUEUE(%s) failed to remove data file - %s", d.name, err)
+			break
+		}
 	}
 
 	d.needSync = false
@@ -481,6 +511,12 @@ func (d *diskQueue) retrieveMetaData() error {
 	d.writeFileNum, d.writePos = writeFileNum, writePos
 	d.nextReadPos = d.readPos
 
+	// we might not have gotten to removing these
+	d.removeFileNum = d.readFileNum
+	for d.removeFileNum > 0 && d.fileNumUsed(d.removeFileNum-1) {
+		d.removeFileNum--
+	}
+
 	// older versions can leave the reader one file ahead of the writer
 	if d.readFileNum > d.writeFileNum {
 		d.writeFileNum = d.readFileNum
@@ -511,6 +547,20 @@ func (d *diskQueue) retrieveMetaData() error {
 	}
 
 	return nil
+}
+
+// fileNumUsed includes .bad files, we don't want to reuse their number
+func (d *diskQueue) fileNumUsed(fileNum int64) bool {
+	fn := d.fileName(fileNum)
+	return fileSize(fn) >= 0 || fileSize(fn+".bad") >= 0
+}
+
+func fileSize(fileName string) int64 {
+	fi, err := os.Stat(fileName)
+	if err != nil {
+		return -1
+	}
+	return fi.Size()
 }
 
 // persistMetaData atomically writes state to the filesystem
@@ -563,12 +613,7 @@ func (d *diskQueue) nextReadFile(err error) {
 	// the writer has moved on and we've read everything
 	consumed := err == io.EOF && d.readFileNum < d.writeFileNum
 
-	if consumed {
-		err = os.Remove(d.fileName(d.readFileNum))
-		if err != nil {
-			d.logf(ERROR, "DISKQUEUE(%s) failed to remove data file - %s", d.name, err)
-		}
-	} else {
+	if !consumed {
 		d.logf(ERROR, "DISKQUEUE(%s) reading at %d of %s - %s",
 			d.name, d.readPos, d.fileName(d.readFileNum), err)
 
@@ -663,7 +708,7 @@ func (d *diskQueue) ioLoop() {
 			d.depth--
 		case d.depthChan <- d.depth:
 		case <-d.emptyChan:
-			d.emptyResponseChan <- d.deleteAllFiles()
+			d.emptyResponseChan <- d.empty()
 			count = 0
 		case dataWrite := <-d.writeChan:
 			count++
